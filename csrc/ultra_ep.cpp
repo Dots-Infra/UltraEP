@@ -153,84 +153,12 @@ std::tuple<int64_t, int64_t, int64_t> get_replica_buffer_layout(int64_t fc1_nume
 }
 
 // ============================================================================
-// GlobalExpertPlacement
-// ============================================================================
-
-void GlobalExpertPlacement::init(int num_layers, int P, int L, int R, int device_id) {
-    num_layers_ = num_layers;
-    p2l_numel = P;
-    l2p_numel = L * R;
-    lcnts_numel = L;
-    quota_numel = L * R;
-    quota_prefix_numel = L * R;
-    rank_quota_numel = L * R;
-    per_layer_data_numel = p2l_numel + l2p_numel + lcnts_numel + quota_numel + quota_prefix_numel;
-    per_layer_data_bytes = per_layer_data_numel * static_cast<int>(sizeof(int32_t));
-
-    // Align stride so each layer starts on a 256-byte boundary (good for DMA)
-    per_layer_stride_bytes = (per_layer_data_bytes + ALIGNMENT_BYTES - 1) / ALIGNMENT_BYTES * ALIGNMENT_BYTES;
-    per_layer_stride_numel = per_layer_stride_bytes / static_cast<int>(sizeof(int32_t));
-    total_bytes = num_layers * per_layer_stride_bytes;
-
-    // Allocate GPU buffer. Individual placement initializers set active fields.
-    CUDA_RUNTIME_CHECK(cudaMalloc(&device_buffer, total_bytes));
-    CUDA_RUNTIME_CHECK(cudaMemset(device_buffer, 0, total_bytes));
-    // Create GPU tensor views with strides
-    auto device_opts = torch::TensorOptions().dtype(torch::kInt32).device(torch::Device(torch::kCUDA, device_id));
-    physical_to_logical_map =
-        torch::from_blob(device_buffer, {num_layers, P}, {per_layer_stride_numel, 1}, device_opts);
-    logical_to_physical_map =
-        torch::from_blob(device_buffer + p2l_numel, {num_layers, L, R}, {per_layer_stride_numel, R, 1}, device_opts);
-    logical_replica_counts = torch::from_blob(
-        device_buffer + p2l_numel + l2p_numel, {num_layers, L}, {per_layer_stride_numel, 1}, device_opts);
-    logical_instance_quota = torch::from_blob(device_buffer + p2l_numel + l2p_numel + lcnts_numel,
-                                              {num_layers, L, R},
-                                              {per_layer_stride_numel, R, 1},
-                                              device_opts);
-    logical_instance_quota_prefix = torch::from_blob(device_buffer + p2l_numel + l2p_numel + lcnts_numel + quota_numel,
-                                                     {num_layers, L, R},
-                                                     {per_layer_stride_numel, R, 1},
-                                                     device_opts);
-    rank_quota_prefix = torch::zeros({num_layers, L, R}, device_opts);
-}
-
-void GlobalExpertPlacement::cleanup() {
-    if (device_buffer != nullptr) {
-        cudaFree(device_buffer);
-        device_buffer = nullptr;
-    }
-    physical_to_logical_map = torch::Tensor();
-    logical_to_physical_map = torch::Tensor();
-    logical_replica_counts = torch::Tensor();
-    logical_instance_quota = torch::Tensor();
-    logical_instance_quota_prefix = torch::Tensor();
-    rank_quota_prefix = torch::Tensor();
-}
-
-std::tuple<int32_t*, int32_t*, int32_t*> GlobalExpertPlacement::get_device_ptrs(int layer_id) const {
-    EP_HOST_ASSERT(layer_id >= 0 && layer_id < num_layers_);
-    int32_t* base = device_buffer + layer_id * per_layer_stride_numel;
-    return std::make_tuple(base, base + p2l_numel, base + p2l_numel + l2p_numel);
-}
-
-std::tuple<int32_t*, int32_t*, int32_t*> GlobalExpertPlacement::get_quota_ptrs(int layer_id) const {
-    EP_HOST_ASSERT(layer_id >= 0 && layer_id < num_layers_);
-    int32_t* base = device_buffer + layer_id * per_layer_stride_numel;
-    int32_t* rank_quota_base =
-        rank_quota_prefix.data_ptr<int32_t>() + static_cast<int64_t>(layer_id) * rank_quota_numel;
-    return std::make_tuple(base + p2l_numel + l2p_numel + lcnts_numel,
-                           base + p2l_numel + l2p_numel + lcnts_numel + quota_numel,
-                           rank_quota_base);
-}
-
-// ============================================================================
 // Manager
 // ============================================================================
 
 Manager::Manager(const int& rank_idx,
                  const int& num_ranks,
                  const int& num_nvl_ranks,
-                 const int& num_layers,
                  const int& num_local_master_experts,
                  const int& num_local_redundant_experts,
                  const int64_t& expert_fc1_numel,
@@ -269,7 +197,6 @@ Manager::Manager(const int& rank_idx,
     : rank_idx(rank_idx),
       num_ranks(num_ranks),
       num_nvl_ranks(num_nvl_ranks),
-      num_layers(num_layers),
       num_local_master_experts(num_local_master_experts),
       num_local_redundant_experts(num_local_redundant_experts),
       num_local_physical_experts(num_local_master_experts + num_local_redundant_experts),
@@ -303,9 +230,7 @@ Manager::Manager(const int& rank_idx,
       weight_sync_relay_min_fanout_gain_(weight_sync_relay_min_fanout_gain),
       balance_threshold_(balance_threshold),
       comm_stream(at::cuda::getStreamFromPool(true)),
-      relay_stream(at::cuda::getStreamFromPool(true)),
-      placement_ready_events_(is_train ? num_layers : 1),
-      placement_ready_stream_ids_(is_train ? num_layers : 1, -1)
+      relay_stream(at::cuda::getStreamFromPool(true))
 
 {
     // Topology and device checks
@@ -360,13 +285,6 @@ Manager::Manager(const int& rank_idx,
                                       expert_fc1_weight_scale_bytes,
                                       expert_fc2_weight_scale_bytes,
                                       weight_data_element_bytes);
-
-    // Allocate global placement tensors using contiguous per-layer device buffers.
-    placement.init(num_layers,
-                   num_global_physical_experts,
-                   num_global_logical_experts,
-                   num_ranks,  // max_replicas_dim = num_ranks
-                   device_id);
 
     const int64_t expert_total_weight_bytes = checked_num_bytes(expert_total_numel, weight_data_element_bytes);
     auto byte_opts = torch::TensorOptions().dtype(torch::kUInt8).device(torch::Device(torch::kCUDA, device_id));
@@ -448,10 +366,12 @@ Manager::Manager(const int& rank_idx,
     copy_remote_pointer_table(remote_barrier_ptrs_external, _remote_barrier_signal_ptrs, num_nvl_ranks);
 
     // Allocate intermediate buffers for task-build and persistent kernels.
-    CUDA_RUNTIME_CHECK(
-        cudaMalloc((void**)&_grad_reduce_tasks, kernels::kMaxGradReduceTaskCount * sizeof(kernels::GradReduceTask)));
+    // Two shards per replica. Each peer can host each of our masters at most once.
+    const int grad_task_capacity =
+        std::max(1, 2 * (num_nvl_ranks - 1) * std::min(num_local_master_experts, num_local_redundant_experts));
+    CUDA_RUNTIME_CHECK(cudaMalloc((void**)&_grad_reduce_tasks, grad_task_capacity * sizeof(kernels::GradReduceTask)));
     CUDA_RUNTIME_CHECK(cudaMalloc((void**)&_global_task_or_tile_counter, sizeof(int)));
-    const int shared_task_capacity = std::max(kernels::kMaxGradReduceTaskCount, _weight_sync_task_capacity);
+    const int shared_task_capacity = std::max(grad_task_capacity, _weight_sync_task_capacity);
     CUDA_RUNTIME_CHECK(cudaMalloc((void**)&_task_tile_offsets, (shared_task_capacity + 1) * sizeof(int)));
 
     CUDA_RUNTIME_CHECK(
@@ -507,25 +427,6 @@ Manager::Manager(const int& rank_idx,
     global_logical_expert_loads_tensor = torch::empty({num_global_logical_experts}, placement_opts);
     local_expert_loads_tensor = torch::empty({num_global_logical_experts}, placement_opts);
     expert_loads_per_rank_tensor = torch::empty({num_ranks, num_global_logical_experts}, placement_opts);
-    // Initialize default placement (master-only) for all layers so sparse reroute
-    // remains valid before the first placement update.
-    for (int lid = 0; lid < num_layers; ++lid) {
-        auto [p2l_ptr, l2p_ptr, lcnts_ptr] = placement.get_device_ptrs(lid);
-        auto [quota_ptr, quota_prefix_ptr, rank_quota_prefix_ptr] = placement.get_quota_ptrs(lid);
-        kernels::init_master_placement(p2l_ptr,
-                                       l2p_ptr,
-                                       lcnts_ptr,
-                                       quota_ptr,
-                                       quota_prefix_ptr,
-                                       rank_quota_prefix_ptr,
-                                       at::cuda::getCurrentCUDAStream().stream(),
-                                       num_global_physical_experts,
-                                       num_global_logical_experts,
-                                       num_ranks,
-                                       num_local_master_experts,
-                                       num_local_redundant_experts,
-                                       num_ranks);
-    }
     CUDA_RUNTIME_CHECK(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()));
 
     // Ready to use.  Symmetric Memory handles and ownership stay on the Python
@@ -625,30 +526,8 @@ void Manager::destroy() {
     CUDA_RUNTIME_CHECK(cudaFree(_reroute_sparse_counters));
     _reroute_sparse_counters = nullptr;
 
-    // Free placement buffers.
-    placement.cleanup();
-
     // Ready to destroy
     _available = false;
-}
-
-void Manager::record_placement_ready(const int layer_id, const at::cuda::CUDAStream& stream) {
-    EP_HOST_ASSERT(layer_id >= 0 && layer_id < num_layers);
-    const int slot = placement_sync_slot(layer_id);
-    placement_ready_events_[slot] = EventHandle(stream);
-    placement_ready_stream_ids_[slot] = static_cast<int64_t>(stream.id());
-}
-
-void Manager::wait_for_placement_ready(const int layer_id, const at::cuda::CUDAStream& stream) const {
-    EP_HOST_ASSERT(layer_id >= 0 && layer_id < num_layers);
-    const int slot = placement_sync_slot(layer_id);
-    if (!placement_ready_events_[slot].has_value()) {
-        return;
-    }
-    if (placement_ready_stream_ids_[slot] == static_cast<int64_t>(stream.id())) {
-        return;
-    }
-    stream_wait(stream, placement_ready_events_[slot].value());
 }
 
 void Manager::compute_local_loads(torch::Tensor& routing_map) {
@@ -668,7 +547,7 @@ void Manager::compute_local_loads(torch::Tensor& routing_map) {
 void Manager::compute_local_loads_sparse(torch::Tensor& topk_ids) {
     EP_HOST_ASSERT(is_available());
     EP_HOST_ASSERT(topk_ids.is_cuda() && topk_ids.is_contiguous() && topk_ids.dtype() == torch::kInt64);
-    EP_HOST_ASSERT(topk_ids.dim() == 2);
+    EP_HOST_ASSERT(topk_ids.dim() == 2 && topk_ids.get_device() == device_id);
 
     auto stream = at::cuda::getCurrentCUDAStream();
     kernels::topk_local_sum(topk_ids.data_ptr<int64_t>(),
@@ -679,9 +558,9 @@ void Manager::compute_local_loads_sparse(torch::Tensor& topk_ids) {
                             stream.stream());
 }
 
-void Manager::solve_placement_legacy(const int& layer_id, torch::Tensor& global_loads) {
+void Manager::solve_placement_legacy(const std::vector<torch::Tensor>& placement, torch::Tensor& global_loads) {
     EP_HOST_ASSERT(is_available());
-    EP_HOST_ASSERT(legacy_placement_ && layer_id >= 0 && layer_id < num_layers);
+    EP_HOST_ASSERT(legacy_placement_);
     EP_HOST_ASSERT(global_loads.is_cuda() && global_loads.is_contiguous() && global_loads.dtype() == torch::kInt32 &&
                    global_loads.dim() == 1 && global_loads.size(0) == num_global_logical_experts);
 
@@ -690,9 +569,8 @@ void Manager::solve_placement_legacy(const int& layer_id, torch::Tensor& global_
         global_logical_expert_loads_tensor.copy_(global_loads);
     }
     auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
-        placement.get_device_ptrs(layer_id);
-    auto [logical_instance_quota, logical_instance_quota_prefix, rank_quota_prefix] =
-        placement.get_quota_ptrs(layer_id);
+        get_placement_ptrs(placement, stream);
+    auto [logical_instance_quota, logical_instance_quota_prefix, rank_quota_prefix] = get_quota_ptrs(placement);
     kernels::legacy::solve_placement(global_logical_expert_loads_tensor.data_ptr<int32_t>(),
                                      nullptr,
                                      physical_to_logical_map,
@@ -714,12 +592,11 @@ void Manager::solve_placement_legacy(const int& layer_id, torch::Tensor& global_
                                      quota_locality_aware_,
                                      quota_oracle_eps_,
                                      quota_kernel_stage_);
-    record_placement_ready(layer_id, stream);
 }
 
-void Manager::solve_placement(const int& layer_id, torch::Tensor& loads_per_rank) {
+void Manager::solve_placement(const std::vector<torch::Tensor>& placement, torch::Tensor& loads_per_rank) {
     EP_HOST_ASSERT(is_available());
-    EP_HOST_ASSERT(!legacy_placement_ && layer_id >= 0 && layer_id < num_layers);
+    EP_HOST_ASSERT(!legacy_placement_);
     EP_HOST_ASSERT(loads_per_rank.is_cuda() && loads_per_rank.is_contiguous() &&
                    loads_per_rank.dtype() == torch::kInt32 && loads_per_rank.dim() == 2 &&
                    loads_per_rank.size(0) == num_ranks && loads_per_rank.size(1) == num_global_logical_experts);
@@ -729,9 +606,8 @@ void Manager::solve_placement(const int& layer_id, torch::Tensor& loads_per_rank
         expert_loads_per_rank_tensor.copy_(loads_per_rank);
     }
     auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
-        placement.get_device_ptrs(layer_id);
-    auto [logical_instance_quota, logical_instance_quota_prefix, rank_quota_prefix] =
-        placement.get_quota_ptrs(layer_id);
+        get_placement_ptrs(placement, stream);
+    auto [logical_instance_quota, logical_instance_quota_prefix, rank_quota_prefix] = get_quota_ptrs(placement);
     kernels::reduce_per_rank_loads(expert_loads_per_rank_tensor.data_ptr<int32_t>(),
                                    global_logical_expert_loads_tensor.data_ptr<int32_t>(),
                                    num_ranks,
@@ -759,26 +635,25 @@ void Manager::solve_placement(const int& layer_id, torch::Tensor& loads_per_rank
                              quota_oracle_eps_,
                              quota_kernel_stage_,
                              rank_idx);
-    record_placement_ready(layer_id, stream);
 }
 
-void Manager::reroute_sparse(const int& layer_id, torch::Tensor& topk_ids) {
+void Manager::reroute_sparse(const torch::Tensor& l2p,
+                             const torch::Tensor& counts,
+                             const std::optional<torch::Tensor>& prefix,
+                             torch::Tensor& topk_ids) {
     EP_HOST_ASSERT(is_available());
-    EP_HOST_ASSERT(layer_id >= 0 && layer_id < num_layers);
-    EP_HOST_ASSERT(topk_ids.is_cuda() && topk_ids.dtype() == torch::kInt64);
-    EP_HOST_ASSERT(topk_ids.dim() == 2);
+    EP_HOST_ASSERT(topk_ids.is_cuda() && topk_ids.is_contiguous() && topk_ids.dtype() == torch::kInt64);
+    EP_HOST_ASSERT(topk_ids.dim() == 2 && topk_ids.get_device() == device_id);
 
     int T = topk_ids.size(0);
     int K = topk_ids.size(1);
     auto stream = at::cuda::getCurrentCUDAStream();
-    wait_for_placement_ready(layer_id, stream);
 
-    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
-        placement.get_device_ptrs(layer_id);
-    (void)physical_to_logical_map;
+    const auto* logical_to_physical_map = placement_ptr(l2p, {num_global_logical_experts, num_ranks}, stream);
+    const auto* logical_replica_counts = placement_ptr(counts, {num_global_logical_experts}, stream);
 
     if (!legacy_placement_) {
-        const int32_t* rank_quota_prefix = std::get<2>(placement.get_quota_ptrs(layer_id));
+        const int32_t* rank_quota_prefix = routing_prefix(prefix);
         kernels::run_sparse_reroute_quota(topk_ids.data_ptr<int64_t>(),
                                           logical_to_physical_map,
                                           logical_replica_counts,
@@ -802,11 +677,16 @@ void Manager::reroute_sparse(const int& layer_id, torch::Tensor& topk_ids) {
     }
 }
 
-std::tuple<torch::Tensor, torch::Tensor> Manager::dense_reroute_forward(const int& layer_id,
+std::tuple<torch::Tensor, torch::Tensor> Manager::dense_reroute_forward(const torch::Tensor& l2p,
+                                                                        const torch::Tensor& counts,
+                                                                        const std::optional<torch::Tensor>& prefix,
                                                                         torch::Tensor& probs,
                                                                         torch::Tensor& routing_map) {
     EP_HOST_ASSERT(is_available());
-    EP_HOST_ASSERT(routing_map.is_cuda() && probs.is_cuda());
+    EP_HOST_ASSERT(routing_map.is_cuda() && probs.is_cuda() && routing_map.get_device() == device_id &&
+                   probs.get_device() == device_id);
+    EP_HOST_ASSERT(routing_map.dim() == 2 && routing_map.size(1) == num_global_logical_experts &&
+                   probs.sizes() == routing_map.sizes());
     EP_HOST_ASSERT(routing_map.dtype() == torch::kBool);
 
     probs = probs.contiguous();
@@ -817,16 +697,14 @@ std::tuple<torch::Tensor, torch::Tensor> Manager::dense_reroute_forward(const in
     const int P = num_global_physical_experts;
     auto device = routing_map.device();
     auto stream = at::cuda::getCurrentCUDAStream();
-    wait_for_placement_ready(layer_id, stream);
 
     auto expanded_probs = torch::zeros({T, P}, torch::TensorOptions().dtype(probs.scalar_type()).device(device));
     auto expanded_rmap = torch::zeros({T, P}, torch::TensorOptions().dtype(torch::kBool).device(device));
     void* expand_probs_ptr = expanded_probs.data_ptr();
     bool* expand_rmap_ptr = expanded_rmap.data_ptr<bool>();
 
-    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
-        placement.get_device_ptrs(layer_id);
-    (void)physical_to_logical_map;
+    const auto* logical_to_physical_map = placement_ptr(l2p, {num_global_logical_experts, num_ranks}, stream);
+    const auto* logical_replica_counts = placement_ptr(counts, {num_global_logical_experts}, stream);
 
     if (T > 0 && L > 0) {
         constexpr int TILE_T = kernels::kDenseRerouteTileTokens;
@@ -840,7 +718,7 @@ std::tuple<torch::Tensor, torch::Tensor> Manager::dense_reroute_forward(const in
         EP_HOST_ASSERT(probs.scalar_type() == torch::kFloat32);
 
         if (!legacy_placement_) {
-            const int32_t* rank_quota_prefix = std::get<2>(placement.get_quota_ptrs(layer_id));
+            const int32_t* rank_quota_prefix = routing_prefix(prefix);
             kernels::run_dense_reroute_forward_quota(routing_map.data_ptr<bool>(),
                                                      probs.data_ptr(),
                                                      logical_to_physical_map,
@@ -874,7 +752,8 @@ std::tuple<torch::Tensor, torch::Tensor> Manager::dense_reroute_forward(const in
     return std::make_tuple(expanded_probs, expanded_rmap);
 }
 
-torch::Tensor Manager::dense_reroute_backward(const int& layer_id,
+torch::Tensor Manager::dense_reroute_backward(const torch::Tensor& l2p,
+                                              const torch::Tensor& counts,
                                               torch::Tensor& grad_expanded_probs,
                                               torch::Tensor& routing_map,
                                               torch::Tensor& expanded_routing_map) {
@@ -890,9 +769,8 @@ torch::Tensor Manager::dense_reroute_backward(const int& layer_id,
     auto device = routing_map.device();
     auto stream = at::cuda::getCurrentCUDAStream();
     auto grad_probs = torch::zeros({T, L}, torch::TensorOptions().dtype(grad_expanded_probs.dtype()).device(device));
-    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
-        placement.get_device_ptrs(layer_id);
-    (void)physical_to_logical_map;
+    const auto* logical_to_physical_map = placement_ptr(l2p, {num_global_logical_experts, num_ranks}, stream);
+    const auto* logical_replica_counts = placement_ptr(counts, {num_global_logical_experts}, stream);
     const bool* rerouted_map = expanded_routing_map.data_ptr<bool>();
 
     if (T > 0 && L > 0) {
@@ -961,32 +839,46 @@ void Manager::set_grad_reduce_deterministic(const bool& deterministic, const int
     grad_reduce_num_sms_ = std::min(grad_reduce_num_sms, num_device_sms);
 }
 
-std::tuple<int32_t*, int32_t*, int32_t*> Manager::get_placement_ptrs(
-    int layer_id,
-    const std::optional<torch::Tensor>& physical_to_logical_map,
-    const std::optional<torch::Tensor>& logical_to_physical_map,
-    const std::optional<torch::Tensor>& logical_replica_counts) const {
-    TORCH_CHECK(layer_id >= 0 && layer_id < num_layers, "Invalid virtual layer_id");
-    const bool external = physical_to_logical_map.has_value();
-    TORCH_CHECK(external == logical_to_physical_map.has_value() && external == logical_replica_counts.has_value(),
-                "Supply all three placement tensors or omit all three");
-    if (!external) {
-        return placement.get_device_ptrs(layer_id);
-    }
+int64_t* Manager::master_ptrs(const torch::Tensor& tensor) const {
+    TORCH_CHECK(tensor.is_cuda() && tensor.get_device() == device_id && tensor.scalar_type() == torch::kInt64 &&
+                    tensor.is_contiguous() && tensor.dim() == 1 && tensor.size(0) == num_local_master_experts,
+                "Expected a contiguous int64 pointer per local master on the Manager device");
+    c10::cuda::CUDACachingAllocator::recordStream(tensor.storage().data_ptr(), comm_stream);
+    return tensor.data_ptr<int64_t>();
+}
 
-    auto checked_ptr = [&](const torch::Tensor& map, at::IntArrayRef shape, const char* name) {
-        TORCH_CHECK(map.is_cuda() && map.get_device() == device_id, name, " must be on the manager's CUDA device");
-        TORCH_CHECK(map.scalar_type() == torch::kInt32, name, " must have dtype int32");
-        TORCH_CHECK(map.sizes() == shape, name, " must have shape ", shape);
-        TORCH_CHECK(map.is_contiguous(), name, " must be contiguous");
-        // External tensors may be released before the asynchronous task build completes.
-        c10::cuda::CUDACachingAllocator::recordStream(map.storage().data_ptr(), comm_stream);
-        return map.data_ptr<int32_t>();
-    };
-    return std::make_tuple(
-        checked_ptr(*physical_to_logical_map, {num_global_physical_experts}, "physical_to_logical_map"),
-        checked_ptr(*logical_to_physical_map, {num_global_logical_experts, num_ranks}, "logical_to_physical_map"),
-        checked_ptr(*logical_replica_counts, {num_global_logical_experts}, "logical_replica_counts"));
+int32_t* Manager::placement_ptr(const torch::Tensor& tensor,
+                                at::IntArrayRef shape,
+                                const at::cuda::CUDAStream& stream) const {
+    TORCH_CHECK(tensor.is_cuda() && tensor.get_device() == device_id && tensor.scalar_type() == torch::kInt32 &&
+                    tensor.is_contiguous() && tensor.sizes() == shape,
+                "Expected a contiguous int32 placement tensor of shape ",
+                shape,
+                " on the Manager device");
+    c10::cuda::CUDACachingAllocator::recordStream(tensor.storage().data_ptr(), stream);
+    return tensor.data_ptr<int32_t>();
+}
+
+const int32_t* Manager::routing_prefix(const std::optional<torch::Tensor>& prefix) const {
+    TORCH_CHECK(prefix.has_value(), "Quota reroute requires rank_quota_prefix");
+    return placement_ptr(*prefix, {num_global_logical_experts, num_ranks}, at::cuda::getCurrentCUDAStream());
+}
+
+std::tuple<int32_t*, int32_t*, int32_t*> Manager::get_placement_ptrs(const std::vector<torch::Tensor>& placement,
+                                                                     const at::cuda::CUDAStream& stream) const {
+    TORCH_CHECK(placement.size() >= 3, "Expected p2l, l2p and replica counts");
+    return {placement_ptr(placement[0], {num_global_physical_experts}, stream),
+            placement_ptr(placement[1], {num_global_logical_experts, num_ranks}, stream),
+            placement_ptr(placement[2], {num_global_logical_experts}, stream)};
+}
+
+std::tuple<int32_t*, int32_t*, int32_t*> Manager::get_quota_ptrs(const std::vector<torch::Tensor>& placement) const {
+    TORCH_CHECK(placement.size() == 6, "Expected placement with three quota tensors");
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    const int64_t shape[] = {num_global_logical_experts, num_ranks};
+    return {placement_ptr(placement[3], shape, stream),
+            placement_ptr(placement[4], shape, stream),
+            placement_ptr(placement[5], shape, stream)};
 }
 
 void Manager::lifetime_barrier(const int channel) {
@@ -994,17 +886,17 @@ void Manager::lifetime_barrier(const int channel) {
         _remote_barrier_signal_ptrs, nvl_rank_idx, num_nvl_ranks, channel, at::cuda::getCurrentCUDAStream().stream());
 }
 
-std::optional<EventHandle> Manager::grad_reduce(const int& layer_id,
+std::optional<EventHandle> Manager::grad_reduce(const std::vector<torch::Tensor>& placement,
                                                 torch::Tensor& local_master_fc1_grad_ptr_tensor,
                                                 torch::Tensor& local_master_fc2_grad_ptr_tensor,
                                                 std::optional<EventHandle>& previous_event,
-                                                bool async,
-                                                const std::optional<torch::Tensor>& physical_to_logical_map_tensor,
-                                                const std::optional<torch::Tensor>& logical_to_physical_map_tensor,
-                                                const std::optional<torch::Tensor>& logical_replica_counts_tensor) {
+                                                bool async) {
     EP_HOST_ASSERT(is_available());
-    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] = get_placement_ptrs(
-        layer_id, physical_to_logical_map_tensor, logical_to_physical_map_tensor, logical_replica_counts_tensor);
+    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
+        get_placement_ptrs(placement, comm_stream);
+
+    auto* local_master_fc1_grad_ptrs = master_ptrs(local_master_fc1_grad_ptr_tensor);
+    auto* local_master_fc2_grad_ptrs = master_ptrs(local_master_fc2_grad_ptr_tensor);
 
     const auto caller_stream = at::cuda::getCurrentCUDAStream();
     const c10::cuda::CUDAStreamGuard stream_guard(comm_stream);
@@ -1018,16 +910,6 @@ std::optional<EventHandle> Manager::grad_reduce(const int& layer_id,
 
     // Peers must finish Wgrad before any rank reads or clears their replicas.
     lifetime_barrier(kernels::kGradBarrierChannelBase);
-
-    EP_HOST_ASSERT(local_master_fc1_grad_ptr_tensor.dtype() == torch::kInt64);
-    EP_HOST_ASSERT(local_master_fc2_grad_ptr_tensor.dtype() == torch::kInt64);
-    EP_HOST_ASSERT(local_master_fc1_grad_ptr_tensor.numel() == num_local_master_experts);
-    EP_HOST_ASSERT(local_master_fc2_grad_ptr_tensor.numel() == num_local_master_experts);
-
-    EP_HOST_ASSERT(local_master_fc1_grad_ptr_tensor.is_cuda());
-    EP_HOST_ASSERT(local_master_fc2_grad_ptr_tensor.is_cuda());
-    int64_t* local_master_fc1_grad_ptrs = local_master_fc1_grad_ptr_tensor.data_ptr<int64_t>();
-    int64_t* local_master_fc2_grad_ptrs = local_master_fc2_grad_ptr_tensor.data_ptr<int64_t>();
 
     kernels::build_grad_reduce_tasks(_task_build_config,
                                      physical_to_logical_map,
@@ -1063,19 +945,23 @@ std::optional<EventHandle> Manager::grad_reduce(const int& layer_id,
     return event;
 }
 
-std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
+std::optional<EventHandle> Manager::weight_sync(const std::vector<torch::Tensor>& placement,
                                                 torch::Tensor& local_master_fc1_weight_ptr_tensor,
                                                 torch::Tensor& local_master_fc2_weight_ptr_tensor,
                                                 torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
                                                 torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
                                                 std::optional<EventHandle>& previous_event,
-                                                bool async,
-                                                const std::optional<torch::Tensor>& physical_to_logical_map_tensor,
-                                                const std::optional<torch::Tensor>& logical_to_physical_map_tensor,
-                                                const std::optional<torch::Tensor>& logical_replica_counts_tensor) {
+                                                bool async) {
     EP_HOST_ASSERT(is_available());
-    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] = get_placement_ptrs(
-        layer_id, physical_to_logical_map_tensor, logical_to_physical_map_tensor, logical_replica_counts_tensor);
+    auto [physical_to_logical_map, logical_to_physical_map, logical_replica_counts] =
+        get_placement_ptrs(placement, comm_stream);
+
+    auto* local_master_fc1_weight_ptrs = master_ptrs(local_master_fc1_weight_ptr_tensor);
+    auto* local_master_fc2_weight_ptrs = master_ptrs(local_master_fc2_weight_ptr_tensor);
+    auto* local_master_fc1_weight_scale_ptrs =
+        expert_weight_scale_total_numel > 0 ? master_ptrs(local_master_fc1_weight_scale_ptr_tensor) : nullptr;
+    auto* local_master_fc2_weight_scale_ptrs =
+        expert_weight_scale_total_numel > 0 ? master_ptrs(local_master_fc2_weight_scale_ptr_tensor) : nullptr;
 
     auto compute_stream = at::cuda::getCurrentCUDAStream();
     const c10::cuda::CUDAStreamGuard stream_guard(comm_stream);
@@ -1100,27 +986,6 @@ std::optional<EventHandle> Manager::weight_sync(const int& layer_id,
 
     // All peers finish consuming old weights and resetting relay flags before overwrite.
     lifetime_barrier(kernels::kWeightBarrierChannelBase);
-
-    EP_HOST_ASSERT(local_master_fc1_weight_ptr_tensor.dtype() == torch::kInt64);
-    EP_HOST_ASSERT(local_master_fc2_weight_ptr_tensor.dtype() == torch::kInt64);
-    EP_HOST_ASSERT(local_master_fc1_weight_ptr_tensor.numel() == num_local_master_experts);
-    EP_HOST_ASSERT(local_master_fc2_weight_ptr_tensor.numel() == num_local_master_experts);
-    if (expert_weight_scale_total_numel > 0) {
-        EP_HOST_ASSERT(local_master_fc1_weight_scale_ptr_tensor.dtype() == torch::kInt64);
-        EP_HOST_ASSERT(local_master_fc2_weight_scale_ptr_tensor.dtype() == torch::kInt64);
-        EP_HOST_ASSERT(local_master_fc1_weight_scale_ptr_tensor.numel() == num_local_master_experts);
-        EP_HOST_ASSERT(local_master_fc2_weight_scale_ptr_tensor.numel() == num_local_master_experts);
-        EP_HOST_ASSERT(local_master_fc1_weight_scale_ptr_tensor.is_cuda());
-        EP_HOST_ASSERT(local_master_fc2_weight_scale_ptr_tensor.is_cuda());
-    }
-    EP_HOST_ASSERT(local_master_fc1_weight_ptr_tensor.is_cuda());
-    EP_HOST_ASSERT(local_master_fc2_weight_ptr_tensor.is_cuda());
-    int64_t* local_master_fc1_weight_ptrs = local_master_fc1_weight_ptr_tensor.data_ptr<int64_t>();
-    int64_t* local_master_fc2_weight_ptrs = local_master_fc2_weight_ptr_tensor.data_ptr<int64_t>();
-    int64_t* local_master_fc1_weight_scale_ptrs =
-        expert_weight_scale_total_numel > 0 ? local_master_fc1_weight_scale_ptr_tensor.data_ptr<int64_t>() : nullptr;
-    int64_t* local_master_fc2_weight_scale_ptrs =
-        expert_weight_scale_total_numel > 0 ? local_master_fc2_weight_scale_ptr_tensor.data_ptr<int64_t>() : nullptr;
 
     kernels::build_weight_sync_task_lists(_task_build_config,
                                           physical_to_logical_map,

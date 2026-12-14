@@ -5,11 +5,6 @@ import sys
 import torch
 import torch.distributed as dist
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO_ROOT in sys.path:
-    sys.path.remove(REPO_ROOT)
-if "" in sys.path and os.path.abspath(os.getcwd()) == REPO_ROOT:
-    sys.path.remove("")
 import ultra_ep
 import ultra_ep._C as _C
 
@@ -49,8 +44,8 @@ def print_rank0(msg: str):
         print(msg, flush=True)
 
 
-def replica_summary(manager, layer_id: int) -> str:
-    replicas = manager.logical_replica_counts[layer_id].float() - 1.0
+def replica_summary(placement: ultra_ep.Placement) -> str:
+    replicas = placement.logical_replica_counts.float() - 1.0
     return (
         f"replicas max/mean/min = {replicas.max().item():.0f}/"
         f"{replicas.mean().item():.2f}/{replicas.min().item():.0f}"
@@ -100,7 +95,6 @@ def create_manager(args, group):
     args.num_local_master = args.num_experts // world_size
     return ultra_ep.Manager(
         group=group,
-        num_layers=1,
         num_local_master_experts=args.num_local_master,
         num_local_redundant_experts=args.num_redundant_experts_per_rank,
         expert_fc1_numel=args.expert_fc1_numel,
@@ -182,17 +176,17 @@ def run_load_ag(manager, args):
 
 
 def expected_replica_weights(
-    manager, args, layer_id, before_data, before_fc1_scales, before_fc2_scales
+    manager, args, placement, before_data, before_fc1_scales, before_fc2_scales
 ):
     rank = dist.get_rank()
     num_local_physical = manager.num_local_physical_experts
-    placement_device = manager.physical_to_logical_map.device
+    placement_device = placement.physical_to_logical_map.device
     local_replica_phys = (
         rank * num_local_physical
         + args.num_local_master
         + torch.arange(args.num_redundant_experts_per_rank, device=placement_device)
     )
-    logical = manager.physical_to_logical_map[layer_id, local_replica_phys]
+    logical = placement.physical_to_logical_map[local_replica_phys]
     valid = logical >= 0
     expected_data = before_data.clone()
     expected_fc1_scales = before_fc1_scales.clone()
@@ -200,7 +194,7 @@ def expected_replica_weights(
     if not bool(valid.any().item()):
         return expected_data, expected_fc1_scales, expected_fc2_scales
 
-    master_phys = manager.logical_to_physical_map[layer_id, logical.clamp_min(0), 0]
+    master_phys = placement.logical_to_physical_map[logical.clamp_min(0), 0]
     for local_replica_idx in torch.nonzero(valid, as_tuple=False).flatten().tolist():
         gid = int(master_phys[local_replica_idx].item())
         expected_data[local_replica_idx, : args.expert_fc1_numel] = (
@@ -227,14 +221,14 @@ def expected_replica_weights(
     return expected_data, expected_fc1_scales, expected_fc2_scales
 
 
-def expected_master_grads(manager, args, layer_id, fc1_grads, fc2_grads):
+def expected_master_grads(manager, args, placement, fc1_grads, fc2_grads):
     rank = dist.get_rank()
     expected_fc1 = [g.clone() for g in fc1_grads]
     expected_fc2 = [g.clone() for g in fc2_grads]
     for local_idx in range(args.num_local_master):
         logical_id = rank * args.num_local_master + local_idx
-        row = manager.logical_to_physical_map[layer_id, logical_id]
-        count = int(manager.logical_replica_counts[layer_id, logical_id].item())
+        row = placement.logical_to_physical_map[logical_id]
+        count = int(placement.logical_replica_counts[logical_id].item())
         for replica_slot in range(1, count):
             phys = int(row[replica_slot].item())
             expected_fc1[local_idx] = expected_fc1[local_idx] + deterministic_tensor(
@@ -248,23 +242,23 @@ def expected_master_grads(manager, args, layer_id, fc1_grads, fc2_grads):
     return expected_fc1, expected_fc2
 
 
-def run_update_and_reroute(manager, args, layer_id, routing_map, probs):
-    def update():
-        manager.update_placement(layer_id, routing_map, verify_reduced_loads=True)
+def run_solve_and_reroute(manager, args, placement, routing_map, probs):
+    def solve():
+        manager.solve_placement(routing_map, out=placement, verify_reduced_loads=True)
 
-    update()
-    update_avg, _, _ = bench(
-        update, args.warmup_iters, args.bench_iters, use_barrier=True
+    solve()
+    solve_avg, _, _ = bench(
+        solve, args.warmup_iters, args.bench_iters, use_barrier=True
     )
     solve_kernel = bench_kineto(
-        update,
+        solve,
         "quota_placement_solve_kernel",
         num_tests=max(3, min(args.bench_iters, 30)),
         barrier_comm_profiling=True,
         suppress_kineto_output=True,
     )
 
-    expanded_probs, expanded_routing = manager.reroute(layer_id, probs, routing_map)
+    expanded_probs, expanded_routing = manager.reroute(placement, probs, routing_map)
     assert bool((expanded_routing.sum(dim=1) == args.topk).all().item())
     rank_load_before = (
         routing_map.sum(dim=0, dtype=torch.int32)
@@ -283,7 +277,7 @@ def run_update_and_reroute(manager, args, layer_id, routing_map, probs):
     )
 
     def reroute():
-        manager.reroute(layer_id, probs, routing_map)
+        manager.reroute(placement, probs, routing_map)
 
     reroute_avg, _, _ = bench(
         reroute, args.warmup_iters, args.bench_iters, use_barrier=True
@@ -297,10 +291,10 @@ def run_update_and_reroute(manager, args, layer_id, routing_map, probs):
     )
     reroute_kernel = sum(reroute_kernel_parts)
     print_metric(
-        "update_placement",
-        update_avg * 1000,
+        "solve_placement",
+        solve_avg * 1000,
         solve_kernel * 1000,
-        replica_summary(manager, layer_id),
+        replica_summary(placement),
         print_fn=print_rank0,
     )
     print_metric(
@@ -315,7 +309,7 @@ def run_update_and_reroute(manager, args, layer_id, routing_map, probs):
     return expanded_probs, expanded_routing
 
 
-def run_weight_sync(manager, args, layer_id, plan_mode: str):
+def run_weight_sync(manager, args, placement, plan_mode: str):
     manager.set_weight_sync_plan_mode(plan_mode)
     fc1_weights = [
         deterministic_tensor(
@@ -358,19 +352,21 @@ def run_weight_sync(manager, args, layer_id, plan_mode: str):
             )
             for local_idx in range(args.num_local_master)
         ]
-    dummy_grads = [
-        torch.empty(0, device="cuda", dtype=args.grad_dtype)
-        for _ in range(args.num_local_master)
-    ]
-    manager.construct_local_master_ptr_pool(
-        layer_id,
-        fc1_weights,
-        fc2_weights,
-        dummy_grads,
-        dummy_grads,
-        fc1_weight_scales=fc1_scales,
-        fc2_weight_scales=fc2_scales,
-    )
+    weight_ptrs = manager.make_weight_ptrs(fc1_weights, fc2_weights)
+    scale_ptrs = {}
+    if fc1_scales is not None:
+        scale_ptrs = dict(
+            fc1_scale_ptrs=manager.make_ptrs(
+                fc1_scales,
+                dtype=args.weight_scale_dtype,
+                numel=args.expert_fc1_weight_scale_numel,
+            ),
+            fc2_scale_ptrs=manager.make_ptrs(
+                fc2_scales,
+                dtype=args.weight_scale_dtype,
+                numel=args.expert_fc2_weight_scale_numel,
+            ),
+        )
     replica = manager.local_replica_weight_buffer
     assert bitwise_equal(
         manager.local_replica_fc1_weight_buffer, replica[:, : args.expert_fc1_numel]
@@ -386,13 +382,13 @@ def run_weight_sync(manager, args, layer_id, plan_mode: str):
     expected, expected_fc1_scales, expected_fc2_scales = expected_replica_weights(
         manager,
         args,
-        layer_id,
+        placement,
         replica.clone(),
         replica_fc1_scales.clone(),
         replica_fc2_scales.clone(),
     )
     dist.barrier()
-    manager.weight_sync(layer_id, async_finish=False)
+    manager.weight_sync(placement, *weight_ptrs, **scale_ptrs)
     torch.cuda.synchronize()
     dist.barrier()
     data_ok = bitwise_equal(replica, expected)
@@ -404,7 +400,7 @@ def run_weight_sync(manager, args, layer_id, plan_mode: str):
     ), f"weight_sync bitwise mismatch on rank {dist.get_rank()}"
 
     def sync_once():
-        manager.weight_sync(layer_id, async_finish=False)
+        manager.weight_sync(placement, *weight_ptrs, **scale_ptrs)
 
     def randomize_replica():
         randomize_tensor(replica)
@@ -438,26 +434,8 @@ def run_weight_sync(manager, args, layer_id, plan_mode: str):
     )
 
 
-def run_grad_reduce(manager, args, layer_id, deterministic: bool):
+def run_grad_reduce(manager, args, placement, deterministic: bool):
     manager.set_grad_reduce_deterministic(deterministic)
-    fc1_weights = [
-        torch.empty(0, device="cuda", dtype=args.weight_data_dtype)
-        for _ in range(args.num_local_master)
-    ]
-    fc2_weights = [
-        torch.empty(0, device="cuda", dtype=args.weight_data_dtype)
-        for _ in range(args.num_local_master)
-    ]
-    fc1_scales = fc2_scales = None
-    if args.expert_weight_scale_total_numel > 0:
-        fc1_scales = [
-            torch.empty(0, device="cuda", dtype=args.weight_scale_dtype)
-            for _ in range(args.num_local_master)
-        ]
-        fc2_scales = [
-            torch.empty(0, device="cuda", dtype=args.weight_scale_dtype)
-            for _ in range(args.num_local_master)
-        ]
     fc1_grads = [
         deterministic_tensor(
             dist.get_rank() * manager.num_local_physical_experts + local_idx,
@@ -476,15 +454,7 @@ def run_grad_reduce(manager, args, layer_id, deterministic: bool):
         )
         for local_idx in range(args.num_local_master)
     ]
-    manager.construct_local_master_ptr_pool(
-        layer_id,
-        fc1_weights,
-        fc2_weights,
-        fc1_grads,
-        fc2_grads,
-        fc1_weight_scales=fc1_scales,
-        fc2_weight_scales=fc2_scales,
-    )
+    grad_ptrs = manager.make_grad_ptrs(fc1_grads, fc2_grads)
     replica = manager.local_replica_grad_buffer
     assert bitwise_equal(
         manager.local_replica_fc1_grad_buffer, replica[:, : args.expert_fc1_numel]
@@ -510,21 +480,19 @@ def run_grad_reduce(manager, args, layer_id, deterministic: bool):
     fc2_base = [g.clone() for g in fc2_grads]
     replica.copy_(replica_ref)
     expected_fc1, expected_fc2 = expected_master_grads(
-        manager, args, layer_id, fc1_grads, fc2_grads
+        manager, args, placement, fc1_grads, fc2_grads
     )
     dist.barrier()
-    manager.grad_reduce(layer_id, async_finish=False)
+    manager.grad_reduce(placement, *grad_ptrs)
     torch.cuda.synchronize()
     dist.barrier()
-    placement_device = manager.physical_to_logical_map.device
+    placement_device = placement.physical_to_logical_map.device
     local_replica_phys = (
         dist.get_rank() * manager.num_local_physical_experts
         + args.num_local_master
         + torch.arange(args.num_redundant_experts_per_rank, device=placement_device)
     )
-    valid_local_replicas = (
-        manager.physical_to_logical_map[layer_id, local_replica_phys] >= 0
-    )
+    valid_local_replicas = placement.physical_to_logical_map[local_replica_phys] >= 0
     zero_correct = True
     if bool(valid_local_replicas.any().item()):
         zero_correct = bool((replica[valid_local_replicas] == 0).all().item())
@@ -552,7 +520,7 @@ def run_grad_reduce(manager, args, layer_id, deterministic: bool):
         replica.copy_(replica_ref)
 
     def reduce_once():
-        manager.grad_reduce(layer_id, async_finish=False)
+        manager.grad_reduce(placement, *grad_ptrs)
 
     avg, _, _ = bench(
         reduce_once,
@@ -689,7 +657,7 @@ def run_hybridep_a2a(args, expanded_routing):
 
 def run_case(manager, args, ratio: float):
     args.imbalance_ratio = ratio
-    layer_id = 0
+    placement = manager.empty_placement()
     actual_tokens = rank_token_count(
         dist.get_rank(), args.tokens_per_rank, args.variable_input_tokens, args.seed
     )
@@ -716,12 +684,12 @@ def run_case(manager, args, ratio: float):
         print_fn=print_rank0,
     )
 
-    _, expanded_routing = run_update_and_reroute(
-        manager, args, layer_id, routing_map, probs
+    _, expanded_routing = run_solve_and_reroute(
+        manager, args, placement, routing_map, probs
     )
     for plan_mode in args.weight_sync_plan_modes:
-        run_weight_sync(manager, args, layer_id, plan_mode)
-    run_grad_reduce(manager, args, layer_id, manager.grad_reduce_deterministic)
+        run_weight_sync(manager, args, placement, plan_mode)
+    run_grad_reduce(manager, args, placement, manager.grad_reduce_deterministic)
     if args.include_token_a2a:
         run_hybridep_a2a(args, expanded_routing)
 

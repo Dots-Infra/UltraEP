@@ -4,11 +4,6 @@ import sys
 
 import torch
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO_ROOT in sys.path:
-    sys.path.remove(REPO_ROOT)
-if "" in sys.path and os.path.abspath(os.getcwd()) == REPO_ROOT:
-    sys.path.remove("")
 import ultra_ep._C as _C
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

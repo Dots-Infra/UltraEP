@@ -1,6 +1,7 @@
+from typing import NamedTuple, Optional
+
 import torch
 import torch.distributed as dist
-from typing import List, Optional, Tuple
 
 import ultra_ep._C as _C
 from .config import load_tuning_from_env
@@ -16,18 +17,79 @@ from .util import (
 )
 
 
+class Placement(NamedTuple):
+    """Ordinary CUDA int32 tensors describing one routing decision.
+
+    E is the global logical expert count, P the global physical expert count,
+    and G the EP group size. All tensors are contiguous on the Manager's device.
+
+    physical_to_logical_map: [P], logical expert at each physical slot, or -1.
+    logical_to_physical_map: [E, G], master first, replicas next, padded with -1.
+    logical_replica_counts: [E], instance counts INCLUDING the master.
+    logical_instance_quota: [E, G], token quota for each physical instance.
+    logical_instance_quota_prefix: [E, G], cumulative instance quotas.
+    rank_quota_prefix: [E, G], cumulative quotas for this source EP rank.
+
+    For example, if rank 0 hosts masters 0 and 1 plus a replica of 3, and
+    rank 1 hosts masters 2 and 3 plus a replica of 1, the three maps are::
+
+        physical_to_logical_map = [0, 1, 3, 2, 3, 1]
+        logical_to_physical_map = [[0, -1], [1, 5], [3, -1], [4, 2]]
+        logical_replica_counts = [1, 2, 1, 2]
+
+    The first three maps agree across EP ranks. Masters are fixed. Each expert
+    has at most one instance per rank, all within its master's NVLink domain.
+    Quota reroute only needs rank_quota_prefix in addition to the maps. The two
+    global quota tensors are solver outputs. Backward needs no quotas.
+
+    Keep the tensors unchanged until every consumer completes. Saving them
+    retains references, so reusing ``out=`` or replaying a CUDA graph overwrites
+    the saved data. Views of a single buffer share a PyTorch version counter.
+
+    Autograd integrations should save ``*placement.maps`` with save_for_backward
+    and reconstruct with ``Placement(*ctx.saved_tensors)``. This keeps lifetime,
+    checkpoint and saved-tensor hooks under the framework's control.
+    """
+
+    physical_to_logical_map: torch.Tensor
+    logical_to_physical_map: torch.Tensor
+    logical_replica_counts: torch.Tensor
+    logical_instance_quota: Optional[torch.Tensor] = None
+    logical_instance_quota_prefix: Optional[torch.Tensor] = None
+    rank_quota_prefix: Optional[torch.Tensor] = None
+
+    @property
+    def maps(self):
+        """The three tensors required by weight sync and grad reduce."""
+        return self[:3]
+
+    @property
+    def routing(self):
+        """Inputs for dense and sparse reroute. Legacy routing ignores the prefix."""
+        return (
+            self.logical_to_physical_map,
+            self.logical_replica_counts,
+            self.rank_quota_prefix,
+        )
+
+
 class Manager:
+    """Shared replica buffers and communication for one EP group and expert layout.
+
+    Parameters and placement belong to the caller. This object has no layer or
+    microbatch state. Use a separate Manager for incompatible expert layouts or
+    concurrently executing expert computations.
+    """
+
     def __init__(
         self,
         group: dist.ProcessGroup,
-        num_layers: int,
         num_local_master_experts: int,
         num_local_redundant_experts: int,
         expert_fc1_numel: int,
         expert_fc2_numel: int,
         is_train: bool = True,
         explicitly_destroy: bool = False,
-        max_microbatches: int = 1,
         legacy_placement: bool = False,
         weight_data_dtype: torch.dtype = torch.bfloat16,
         weight_scale_dtype: torch.dtype = torch.float32,
@@ -50,7 +112,6 @@ class Manager:
         self.rank = group.rank()
         self.num_ranks = group.size()
 
-        self.num_layers = num_layers
         self.num_local_master_experts = num_local_master_experts
         self.num_local_redundant_experts = num_local_redundant_experts
         self.expert_fc1_numel = expert_fc1_numel
@@ -77,29 +138,6 @@ class Manager:
         )
         self.num_global_logical_experts = num_local_master_experts * self.num_ranks
         self.is_train = is_train
-
-        # PP/VPP support: multiple micro-batches may be in-flight simultaneously.
-        # Each (real_layer, microbatch_slot) pair gets a unique "virtual layer ID"
-        # so that placement maps and reroute buffers don't collide across micro-batches.
-        # For DDP-only (max_microbatches=1) the virtual ID equals the real layer ID.
-        self.max_microbatches = max(1, max_microbatches)
-        self.real_num_alloc_layers = num_layers + 3  # padding for 1-indexed layer IDs
-        self.num_alloc_layers = self.real_num_alloc_layers * self.max_microbatches
-
-        # Master weight/grad pointer pools, indexed by real layer.
-        self.local_master_fc1_weight_ptr_pool = [None] * self.real_num_alloc_layers
-        self.local_master_fc2_weight_ptr_pool = [None] * self.real_num_alloc_layers
-        self.local_master_fc1_weight_scale_ptr_pool = [
-            None
-        ] * self.real_num_alloc_layers
-        self.local_master_fc2_weight_scale_ptr_pool = [
-            None
-        ] * self.real_num_alloc_layers
-        self.local_master_fc1_grad_ptr_pool = [None] * self.real_num_alloc_layers
-        self.local_master_fc2_grad_ptr_pool = [None] * self.real_num_alloc_layers
-
-        # Per-real-layer micro-batch slot counters (wraps modulo max_microbatches)
-        self._mb_counters = [0] * self.real_num_alloc_layers
 
         tuning = load_tuning_from_env()
         self.grad_reduce_num_sms = tuning.grad_reduce_num_sms
@@ -204,7 +242,6 @@ class Manager:
             self.rank,
             self.num_ranks,
             self.nvl_domain_size,
-            self.num_alloc_layers,
             num_local_master_experts,
             num_local_redundant_experts,
             expert_fc1_numel,
@@ -245,37 +282,20 @@ class Manager:
         retain_runtime()
 
         # Symmetric rendezvous makes the mapped addresses visible, but the C++
-        # constructor also initializes local relay flags and placement state.
+        # constructor also initializes local relay flags and gradient storage.
         # Keep the old constructor-level readiness guarantee without a
         # communication-library-specific barrier.
         dist.barrier(group=self.group)
 
-        # Placement maps are device-resident. Tests and diagnostics should reduce
-        # metrics on GPU and only materialize small scalar summaries for printing.
-        self._physical_to_logical_map: torch.Tensor = (
-            self.runtime.get_physical_to_logical_map_tensor()
-        )
-        self._logical_to_physical_map: torch.Tensor = (
-            self.runtime.get_logical_to_physical_map_tensor()
-        )
-        self._logical_replica_counts: torch.Tensor = (
-            self.runtime.get_logical_replica_counts_tensor()
-        )
-        self._logical_instance_quota: torch.Tensor = (
-            self.runtime.get_logical_instance_quota_tensor()
-        )
-        self._logical_instance_quota_prefix: torch.Tensor = (
-            self.runtime.get_logical_instance_quota_prefix_tensor()
-        )
-        self._rank_quota_prefix: torch.Tensor = (
-            self.runtime.get_rank_quota_prefix_tensor()
-        )
+        # Reuse load buffers across solves. Keep reductions on the GPU and
+        # copy only small diagnostic summaries to the host.
         self._local_expert_loads: torch.Tensor = (
             self.runtime.get_local_expert_loads_tensor()
         )
         self._expert_loads_per_rank: torch.Tensor = (
             self.runtime.get_expert_loads_per_rank_tensor()
         )
+        self._empty_ptrs = torch.empty(0, dtype=torch.int64, device=device)
         # Full buffers keep the original contiguous expert layout for backward
         # compatibility. The fc1/fc2 tensors below are strided views into these
         # buffers: each expert row is contiguous, while rows use the full-expert stride.
@@ -343,7 +363,6 @@ class Manager:
             self.local_replica_fc1_grad_buffer = None
             self.local_replica_fc2_grad_buffer = None
 
-        self.check_tensors_blob_from_cpp()
         self._load_profiler = ExpertLoadProfiler(
             config=self._load_profile_config,
             group_rank=self.rank,
@@ -352,8 +371,6 @@ class Manager:
                 "ep_group_id": f"{self.id:x}",
                 "ep_rank": self.rank,
                 "ep_size": self.num_ranks,
-                "num_layers": self.num_layers,
-                "max_microbatches": self.max_microbatches,
                 "num_local_master_experts": self.num_local_master_experts,
                 "num_local_redundant_experts": self.num_local_redundant_experts,
                 "num_local_physical_experts": self.num_local_physical_experts,
@@ -363,39 +380,6 @@ class Manager:
                 "placement_mode": self.reroute_mode,
             },
         )
-
-    @property
-    def physical_to_logical_map(self) -> torch.Tensor:
-        return self._physical_to_logical_map
-
-    @property
-    def logical_to_physical_map(self) -> torch.Tensor:
-        return self._logical_to_physical_map
-
-    @property
-    def logical_replica_counts(self) -> torch.Tensor:
-        return self._logical_replica_counts
-
-    @property
-    def logical_instance_quota(self) -> torch.Tensor:
-        return self._logical_instance_quota
-
-    @property
-    def logical_instance_quota_prefix(self) -> torch.Tensor:
-        return self._logical_instance_quota_prefix
-
-    @property
-    def rank_quota_prefix(self) -> torch.Tensor:
-        return self._rank_quota_prefix
-
-    def get_quota_tensor(self, layer_id: int) -> torch.Tensor:
-        return self._logical_instance_quota[layer_id]
-
-    def get_quota_prefix_tensor(self, layer_id: int) -> torch.Tensor:
-        return self._logical_instance_quota_prefix[layer_id]
-
-    def get_rank_quota_prefix_tensor(self, layer_id: int) -> torch.Tensor:
-        return self._rank_quota_prefix[layer_id]
 
     def destroy(self):
         """Collectively release buffers before destroying the EP process group.
@@ -448,231 +432,120 @@ class Manager:
         ):
             self._destroy(collective=False)
 
-    def allocate_microbatch_slot(self, real_layer_id: int) -> int:
-        """Allocate the next virtual layer ID for this real layer.
+    def make_ptrs(self, tensors, *, dtype, numel):
+        """Build a pointer tensor. The caller must retain the referenced tensors.
 
-        Maps ``(real_layer_id, mb_slot)`` → ``virtual_layer_id`` using:
-            ``virtual = real_layer_id * max_microbatches + (counter % max_microbatches)``
-
-        The counter wraps modulo ``max_microbatches``, so once a micro-batch's
-        backward completes and frees a slot, that slot can be reused by a later
-        micro-batch.  The caller must ensure ``max_microbatches`` is at least as
-        large as the peak number of in-flight micro-batches per layer.
-
-        For DDP-only (``max_microbatches == 1``), the virtual ID equals the real
-        layer ID and the counter overhead is a single integer increment.
+        Bind after the framework has finalized parameter and gradient storage.
+        Rebuild the pointers if that storage changes. Custom pointer tables
+        must be contiguous CUDA int64 vectors with one address per local master.
         """
-        assert real_layer_id < self.real_num_alloc_layers
-        mb_slot = self._mb_counters[real_layer_id] % self.max_microbatches
-        self._mb_counters[real_layer_id] += 1
-        return real_layer_id * self.max_microbatches + mb_slot
-
-    def _real_layer_id(self, virtual_layer_id: int) -> int:
-        """Map a virtual layer ID back to the real layer ID."""
-        return virtual_layer_id // self.max_microbatches
-
-    def _profile_physical_loads_from_quota(
-        self, layer_id: int, fused: bool = True
-    ) -> torch.Tensor:
-        l2p = self._logical_to_physical_map[layer_id]
-        quota = self._logical_instance_quota[layer_id]
-        if fused:
-            return profile_physical_loads_from_quota_triton(
-                self._physical_to_logical_map[layer_id],
-                l2p,
-                quota,
-            )
-
-        flat_l2p = l2p.reshape(-1)
-        flat_quota = quota.reshape(-1)
-        valid = flat_l2p >= 0
-        post_loads = torch.zeros(
-            (self.num_global_physical_experts,),
-            dtype=torch.int32,
-            device=quota.device,
-        )
-        post_loads.scatter_add_(
-            0,
-            flat_l2p.clamp_min(0),
-            torch.where(valid, flat_quota, torch.zeros_like(flat_quota)),
-        )
-        return post_loads
-
-    def construct_local_master_ptr_pool(
-        self,
-        layer_id: int,
-        fc1_weights: List[torch.Tensor],
-        fc2_weights: List[torch.Tensor],
-        fc1_grads: Optional[List[torch.Tensor]] = None,
-        fc2_grads: Optional[List[torch.Tensor]] = None,
-        fc1_weight_scales: Optional[List[torch.Tensor]] = None,
-        fc2_weight_scales: Optional[List[torch.Tensor]] = None,
-    ):
-        assert layer_id < self.real_num_alloc_layers
-        assert len(fc1_weights) == self.num_local_master_experts
-        assert len(fc2_weights) == self.num_local_master_experts
-
-        def check_tensors_dtype(tensors: List[torch.Tensor], dtype: torch.dtype):
-            for t in tensors:
-                assert (
-                    t.dtype == dtype
-                ), f"Expected weight/grad dtype {dtype}, got {t.dtype}"
-
-        check_tensors_dtype(fc1_weights, self.weight_data_dtype)
-        check_tensors_dtype(fc2_weights, self.weight_data_dtype)
-
-        def _to_dataptr_tensor(tensors: List[torch.Tensor], device) -> torch.Tensor:
-            return torch.tensor(
-                [t.data_ptr() for t in tensors], dtype=torch.int64, device=device
-            ).contiguous()
-
-        weight_or_grad_device = torch.device("cuda", self.device)
-        self.local_master_fc1_weight_ptr_pool[layer_id] = _to_dataptr_tensor(
-            fc1_weights, device=weight_or_grad_device
-        )
-        self.local_master_fc2_weight_ptr_pool[layer_id] = _to_dataptr_tensor(
-            fc2_weights, device=weight_or_grad_device
+        if len(tensors) != self.num_local_master_experts:
+            raise ValueError("Expected one tensor per local master expert")
+        for tensor in tensors:
+            if (
+                tensor.device != torch.device("cuda", self.device)
+                or tensor.dtype != dtype
+                or tensor.numel() != numel
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError("Invalid master expert tensor")
+        return torch.tensor(
+            [t.data_ptr() for t in tensors],
+            dtype=torch.int64,
+            device=torch.device("cuda", self.device),
         )
 
-        if self.expert_weight_scale_total_numel > 0:
-            if fc1_weight_scales is None or fc2_weight_scales is None:
-                raise AssertionError(
-                    "Weight scale tensors are required when scale numel is non-zero"
-                )
-            assert len(fc1_weight_scales) == self.num_local_master_experts
-            assert len(fc2_weight_scales) == self.num_local_master_experts
-            check_tensors_dtype(fc1_weight_scales, self.weight_scale_dtype)
-            check_tensors_dtype(fc2_weight_scales, self.weight_scale_dtype)
-            self.local_master_fc1_weight_scale_ptr_pool[layer_id] = _to_dataptr_tensor(
-                fc1_weight_scales, device=weight_or_grad_device
-            )
-            self.local_master_fc2_weight_scale_ptr_pool[layer_id] = _to_dataptr_tensor(
-                fc2_weight_scales, device=weight_or_grad_device
-            )
-        else:
-            empty_ptrs = torch.empty(0, dtype=torch.int64, device=weight_or_grad_device)
-            self.local_master_fc1_weight_scale_ptr_pool[layer_id] = empty_ptrs
-            self.local_master_fc2_weight_scale_ptr_pool[layer_id] = empty_ptrs
+    def make_weight_ptrs(self, fc1, fc2):
+        """Return caller-owned weight pointer tables for this expert layout."""
+        return (
+            self.make_ptrs(
+                fc1, dtype=self.weight_data_dtype, numel=self.expert_fc1_numel
+            ),
+            self.make_ptrs(
+                fc2, dtype=self.weight_data_dtype, numel=self.expert_fc2_numel
+            ),
+        )
 
-        if self.is_train:
-            assert (
-                fc1_grads is not None and fc2_grads is not None
-            ), "Grad tensors required in training mode"
-            assert len(fc1_grads) == self.num_local_master_experts
-            assert len(fc2_grads) == self.num_local_master_experts
-            check_tensors_dtype(fc1_grads, self.grad_dtype)
-            check_tensors_dtype(fc2_grads, self.grad_dtype)
-            self.local_master_fc1_grad_ptr_pool[layer_id] = _to_dataptr_tensor(
-                fc1_grads, device=weight_or_grad_device
-            )
-            self.local_master_fc2_grad_ptr_pool[layer_id] = _to_dataptr_tensor(
-                fc2_grads, device=weight_or_grad_device
-            )
+    def make_grad_ptrs(self, fc1, fc2):
+        """Return caller-owned gradient pointer tables for this expert layout."""
+        return (
+            self.make_ptrs(fc1, dtype=self.grad_dtype, numel=self.expert_fc1_numel),
+            self.make_ptrs(fc2, dtype=self.grad_dtype, numel=self.expert_fc2_numel),
+        )
 
     def grad_reduce(
         self,
-        layer_id: int,
+        placement: Placement,
+        fc1_grad_ptrs: torch.Tensor,
+        fc2_grad_ptrs: torch.Tensor,
         previous_event: Optional[EventHandle] = None,
         async_finish: bool = False,
-        *,
-        physical_to_logical_map: Optional[torch.Tensor] = None,
-        logical_to_physical_map: Optional[torch.Tensor] = None,
-        logical_replica_counts: Optional[torch.Tensor] = None,
     ):
-        """Aggregate replica gradients to masters.
+        """Add replica Wgrad to masters and clear the consumed replica gradients.
 
-        Args:
-            layer_id: Virtual layer ID (encodes both real layer and micro-batch
-                slot).  Used for placement map lookup in C++.  Master pointer
-                pools are looked up by the real layer ID derived from this.
+        Pass the FC1 and FC2 tables from ``make_grad_ptrs``. Each master reads
+        the gradients of its replicas from peer buffers and accumulates them
+        into its existing FP32 gradient. Reduce every microbatch before the
+        same replica slots can be assigned to different masters.
 
-        Notes:
-            All domain ranks must participate, including ranks without tasks.
-            The calling stream or previous_event must cover local Wgrad producers.
-            Completion covers remote reads and clearing of replica gradients.
-            Wait on the returned event before reuse when async_finish=True.
-            Supply all three placement tensors or omit all of them. Explicit
-            placement has the same contract as ``weight_sync`` and must match
-            the placement used by the corresponding forward pass.
-            The grad-reduce SM budget is controlled globally via the
-            ``ULTRA_EP_GRAD_REDUCE_NUM_SMS`` environment variable.
-            Set ``ULTRA_EP_GRAD_REDUCE_DETERMINISTIC=1`` to use the deterministic
-            non-atomic path.
+        Use the same maps as forward. All domain ranks participate, including
+        those without tasks. The caller stream or ``previous_event`` must cover
+        Wgrad producers. With ``async_finish=True``, wait on the returned event
+        before reusing replica gradients or reporting masters ready to DDP.
+        Completion covers remote reads and clearing of replica gradients.
+
+        ``ULTRA_EP_GRAD_REDUCE_NUM_SMS`` controls the SM budget for overlap.
+        ``ULTRA_EP_GRAD_REDUCE_DETERMINISTIC=1`` selects the non-atomic path
+        that accumulates replicas in placement order.
         """
-        assert layer_id < self.num_alloc_layers
-        real_lid = self._real_layer_id(layer_id)
-        assert (
-            self.local_master_fc1_grad_ptr_pool[real_lid] is not None
-            and self.local_master_fc2_grad_ptr_pool[real_lid] is not None
-        )
+        if not self.is_train:
+            raise ValueError("grad_reduce requires a training Manager")
         event = self.runtime.grad_reduce(
-            layer_id,
-            self.local_master_fc1_grad_ptr_pool[real_lid],
-            self.local_master_fc2_grad_ptr_pool[real_lid],
+            placement.maps,
+            fc1_grad_ptrs,
+            fc2_grad_ptrs,
             getattr(previous_event, "event", None),
             async_finish,
-            physical_to_logical_map,
-            logical_to_physical_map,
-            logical_replica_counts,
         )
         return EventHandle(event)
 
     def weight_sync(
         self,
-        layer_id: int,
+        placement: Placement,
+        fc1_weight_ptrs: torch.Tensor,
+        fc2_weight_ptrs: torch.Tensor,
         previous_event: Optional[EventHandle] = None,
         async_finish: bool = False,
         *,
-        physical_to_logical_map: Optional[torch.Tensor] = None,
-        logical_to_physical_map: Optional[torch.Tensor] = None,
-        logical_replica_counts: Optional[torch.Tensor] = None,
+        fc1_scale_ptrs: Optional[torch.Tensor] = None,
+        fc2_scale_ptrs: Optional[torch.Tensor] = None,
     ):
         """Collectively copy master weights to replicas within each NVLink domain.
 
-        The runtime derives a deterministic communication plan from the current
-        placement. Mild cases stay on the flat direct fan-out path; extreme hot
-        masters may use a staged relay plan to reduce source-side bottlenecks.
+        Pass the FC1 and FC2 tables from ``make_weight_ptrs``. Each rank derives
+        the same communication plan from the placement maps. Direct fan-out
+        sends weights from the master to each replica. For hot experts, staged
+        relay lets some replicas forward the weights to reduce master traffic.
 
-        Args:
-            layer_id: Virtual layer ID.  Used for placement map lookup in C++.
-                Master pointer pools are looked up by the derived real layer ID.
-            previous_event: Optional event to wait for before starting.
-            async_finish: If True, return immediately with an event handle.
-            physical_to_logical_map: Optional CUDA int32 [P] placement.
-            logical_to_physical_map: Optional CUDA int32 [L, EP] inverse map.
-            logical_replica_counts: Optional CUDA int32 [L] counts including masters.
+        All domain ranks participate in the same order, even those with no
+        replicas to send. Keep inputs unchanged until completion. The caller stream or
+        ``previous_event`` must cover placement and weight readiness as well as
+        previous replica consumers. With ``async_finish=True``, wait on the
+        returned event before reading replicas. It covers incoming peer writes
+        for both direct and staged relay plans.
 
-        Notes:
-            All domain ranks must participate, including ranks without tasks.
-            The calling stream or previous_event must cover previous replica consumers.
-            Completion covers incoming peer writes; wait on the returned event
-            before consuming replica weights when async_finish=True.
-            Supply all three maps or omit all to use internal placement.
-            External maps must be contiguous on the manager's device and agree
-            across ranks: fixed masters first, at most one instance per rank,
-            replicas within the master's NVLink domain, and -1 for unused entries.
-            Keep inputs unchanged until completion; previous_event or the calling
-            stream must cover both weight and placement readiness.
-
-        Returns:
-            EventHandle if async_finish=True, else None.
+        For quantized weights, pass both scale pointer tables. Refresh any
+        cached quantized or transposed weights when a slot changes experts.
         """
-        assert 0 <= layer_id < self.num_alloc_layers
-        real_lid = self._real_layer_id(layer_id)
-        assert self.local_master_fc1_weight_ptr_pool[real_lid] is not None
-        assert self.local_master_fc2_weight_ptr_pool[real_lid] is not None
-        with torch.cuda.nvtx.range(f"Launch weight_sync (layer {layer_id})"):
+        with torch.cuda.nvtx.range("Launch weight_sync"):
             event = self.runtime.weight_sync(
-                layer_id,
-                self.local_master_fc1_weight_ptr_pool[real_lid],
-                self.local_master_fc2_weight_ptr_pool[real_lid],
-                self.local_master_fc1_weight_scale_ptr_pool[real_lid],
-                self.local_master_fc2_weight_scale_ptr_pool[real_lid],
+                placement.maps,
+                fc1_weight_ptrs,
+                fc2_weight_ptrs,
+                self._empty_ptrs if fc1_scale_ptrs is None else fc1_scale_ptrs,
+                self._empty_ptrs if fc2_scale_ptrs is None else fc2_scale_ptrs,
                 getattr(previous_event, "event", None),
                 async_finish,
-                physical_to_logical_map,
-                logical_to_physical_map,
-                logical_replica_counts,
             )
             return EventHandle(event)
 
@@ -692,13 +565,36 @@ class Manager:
             self.grad_reduce_deterministic, self.grad_reduce_num_sms
         )
 
-    def _solve_placement_from_local_loads(self, layer_id: int):
-        """Gather EP-wide metadata and solve on the calling CUDA stream."""
+    def empty_placement(self) -> Placement:
+        """Allocate ordinary, caller-owned tensors; also usable as graph outputs.
+
+        Order: p2l, l2p, counts, quota, quota prefix, rank quota prefix.
+        Only the first three are needed after forward reroute has finished.
+        """
+        L, P, G = (
+            self.num_global_logical_experts,
+            self.num_global_physical_experts,
+            self.num_ranks,
+        )
+        return Placement(
+            *(
+                torch.empty(shape, dtype=torch.int32, device=self.device)
+                for shape in ((P,), (L, G), (L,), (L, G), (L, G), (L, G))
+            )
+        )
+
+    def _solve_placement_from_local_loads(self, out, profile_layer):
+        """Gather EP-wide loads and solve on the calling CUDA stream."""
+        if out is None:
+            out = self.empty_placement()
+        else:
+            # Native writes bypass PyTorch's in-place version tracking.
+            torch.autograd.graph.increment_version(out)
         if self.legacy_placement:
             global_loads = self.runtime.get_global_logical_expert_loads_tensor()
             global_loads.copy_(self._local_expert_loads)
             dist.all_reduce(global_loads, group=self.group)
-            self.runtime.solve_placement_legacy(layer_id, global_loads)
+            self.runtime.solve_placement_legacy(out, global_loads)
         else:
             if self._nvl_load_peer_ptrs is not None:
                 _C.nvl_all_gather_loads(
@@ -713,276 +609,107 @@ class Manager:
                     self._local_expert_loads,
                     group=self.group,
                 )
-            self.runtime.solve_placement(layer_id, self._expert_loads_per_rank)
-        self._load_profiler.stage_pre(
-            layer_id,
-            self._real_layer_id(layer_id),
-            self.runtime.get_global_logical_expert_loads_tensor(),
-        )
-
-    def update_placement(
-        self,
-        layer_id: int,
-        routing_map: torch.Tensor,
-        verify_reduced_loads: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Update expert placement for a single layer based on real-time load statistics.
-
-        Runs the default device placement algorithm and only falls back to the
-        legacy CPU implementation when ``legacy_placement=True``:
-          1. Masters remain fixed at their pre-assigned positions.
-          2. Per NVL domain, greedily replicates the most loaded experts.
-          3. Per NVL domain, packs replicas to GPU slots via LPT bin-packing,
-             ensuring replicas are never placed on the same GPU as their master.
-
-        Deterministic: all ranks compute identical results, no broadcast needed.
-
-        Args:
-            layer_id: The MoE layer index to update.
-            routing_map: [num_tokens, num_global_logical_experts] bool tensor, logical routing map.
-
-        Returns:
-            CUDA int32 views of (physical_to_logical_map, logical_to_physical_map,
-            logical_replica_counts) for this virtual layer. Treat them as read-only;
-            they remain valid until this slot is updated or the manager is destroyed.
-        """
-        assert layer_id < self.num_alloc_layers
-        routing_map = routing_map.contiguous()
-        with torch.cuda.nvtx.range(f"Update placement (layer {layer_id})"):
-            self.runtime.compute_local_loads(routing_map)
-            self._solve_placement_from_local_loads(layer_id)
-        if verify_reduced_loads:
-            global_logical_expert_loads = routing_map.sum(dim=0, dtype=torch.int32)
-            dist.all_reduce(global_logical_expert_loads, group=self.group)
-            assert torch.equal(
-                global_logical_expert_loads,
+            self.runtime.solve_placement(out, self._expert_loads_per_rank)
+        if profile_layer is not None and self._load_profiler.enabled:
+            self._load_profiler.stage_pre(
+                profile_layer,
+                profile_layer,
                 self.runtime.get_global_logical_expert_loads_tensor(),
             )
-        return (
-            self._physical_to_logical_map[layer_id],
-            self._logical_to_physical_map[layer_id],
-            self._logical_replica_counts[layer_id],
-        )
+            if self._load_profiler.has_staged(profile_layer):
+                self._load_profiler.record_post(
+                    profile_layer,
+                    profile_physical_loads_from_quota_triton(
+                        out.physical_to_logical_map,
+                        out.logical_to_physical_map,
+                        out.logical_instance_quota,
+                    ),
+                )
+        return out
 
-    def update_placement_sparse(
+    def solve_placement(
         self,
-        layer_id: int,
-        topk_ids: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Plan from topk IDs and return the same views as ``update_placement``.
+        routing_map: torch.Tensor,
+        *,
+        out: Optional[Placement] = None,
+        profile_layer: Optional[int] = None,
+        verify_reduced_loads: bool = False,
+    ) -> Placement:
+        """Solve placement from a bool routing map of shape [tokens, logical experts].
 
-        Planning runs on the calling CUDA stream without blocking the CPU.
-        Other consumer streams must establish their own dependency.
+        Masters stay fixed. Within each NVLink domain, the GPU solver searches
+        for a feasible peak rank load, assigns replica slots to offload busy
+        ranks, and divides each expert's token quota among its instances.
+        Each EP rank derives the same maps from the gathered loads without a
+        broadcast. Only the routing prefix depends on the source rank.
+
+        With ``legacy_placement=True``, the CPU solver greedily replicates hot
+        experts and packs replicas in decreasing load order (LPT). This path
+        synchronizes with the host and uses round-robin routing.
+
+        Returns fresh tensors by default. To reuse storage, allocate it once
+        with ``empty_placement()`` and pass it as ``out`` after all previous
+        consumers finish. Serialize solves on the calling CUDA stream and
+        establish dependencies for other streams. ``profile_layer`` only labels
+        load profiles. ``verify_reduced_loads`` adds a reference all-reduce
+        and a synchronizing comparison for debugging.
         """
-        assert layer_id < self.num_alloc_layers
-        topk_ids = topk_ids.contiguous()
-        self.runtime.compute_local_loads_sparse(topk_ids)
-        self._solve_placement_from_local_loads(layer_id)
-        return (
-            self._physical_to_logical_map[layer_id],
-            self._logical_to_physical_map[layer_id],
-            self._logical_replica_counts[layer_id],
-        )
+        with torch.cuda.nvtx.range("Solve placement"):
+            self.runtime.compute_local_loads(routing_map.contiguous())
+            out = self._solve_placement_from_local_loads(out, profile_layer)
+        if verify_reduced_loads:
+            loads = routing_map.sum(dim=0, dtype=torch.int32)
+            dist.all_reduce(loads, group=self.group)
+            assert torch.equal(
+                loads, self.runtime.get_global_logical_expert_loads_tensor()
+            )
+        return out
+
+    def solve_placement_sparse(
+        self,
+        topk_ids: torch.Tensor,
+        *,
+        out: Optional[Placement] = None,
+        profile_layer: Optional[int] = None,
+    ) -> Placement:
+        """Like ``solve_placement``, using int64 logical IDs of shape [tokens, top_k].
+
+        Solving leaves the IDs unchanged. ``reroute_sparse`` rewrites them in place.
+        """
+        self.runtime.compute_local_loads_sparse(topk_ids.contiguous())
+        return self._solve_placement_from_local_loads(out, profile_layer)
 
     def reroute(
         self,
-        layer_id: int,
-        probs: torch.Tensor,
-        routing_map: torch.Tensor,
-        backend: str = "cuda",
-    ):
-        """
-        Expand routing from logical experts to physical experts using deterministic
-        round-robin dispatch.
-
-        For each logical expert l with C_l = lcnts[l] physical instances,
-        the k-th token (by global token index) routed to l is dispatched to
-        physical expert l2p[l, k % C_l].
-
-        Args:
-            layer_id: The MoE layer index to reroute.
-            probs: [num_tokens, num_logical_experts] float tensor, routing probabilities.
-            routing_map: [num_tokens, num_logical_experts] bool tensor, logical routing map.
-        Returns:
-            expanded_probs: [num_tokens, num_physical_experts] float tensor, expanded probabilities.
-            expanded_routing_map: [num_tokens, num_physical_experts] bool tensor, physical routing map.
-        """
-
-        if backend != "cuda":
-            raise ValueError(
-                "Only backend='cuda' is supported; CPU reroute has been removed"
-            )
-
-        expanded_probs, expanded_routing_map = self._dense_reroute(
-            layer_id, probs, routing_map
-        )
-        if self._load_profiler.has_staged(layer_id):
-            self._load_profiler.record_post(
-                layer_id, self._profile_physical_loads_from_quota(layer_id)
-            )
-
-        return expanded_probs, expanded_routing_map
-
-    def _dense_reroute(
-        self,
-        layer_id: int,
+        placement: Placement,
         probs: torch.Tensor,
         routing_map: torch.Tensor,
     ):
-        """Dense reroute through the fused device kernel."""
-        if self.is_train and probs.requires_grad:
-            expanded_probs, expanded_routing_map = _DenseRerouteFunction.apply(
-                probs,
-                routing_map,
-                self,
-                layer_id,
-            )
-        else:
-            with torch.cuda.nvtx.range(f"Dense reroute forward (layer {layer_id})"):
-                expanded_probs, expanded_routing_map = (
-                    self.runtime.dense_reroute_forward(layer_id, probs, routing_map)
-                )
+        """Expand float32 probabilities and a bool routing map from logical to physical experts.
 
-        return expanded_probs, expanded_routing_map
+        Both inputs have shape [tokens, logical experts]. The returned pair
+        has shape [tokens, physical experts] for both probabilities and mask.
+        For each selected logical expert, the source rank's quota prefix
+        selects one physical instance. Legacy routing sends the k-th local
+        token for expert l to l2p[l, k % counts[l]], counting from zero.
 
-    def reroute_sparse(
-        self,
-        layer_id: int,
-        topk_ids: torch.Tensor,
-    ):
-        assert layer_id < self.num_alloc_layers
+        Autograd uses the expanded mask to gather gradients from the exact
+        instance selected in forward. For token t and physical instance p::
 
-        self.runtime.reroute_sparse(layer_id, topk_ids)
-        if self._load_profiler.has_staged(layer_id):
-            self._load_profiler.record_post(
-                layer_id, self._profile_physical_loads_from_quota(layer_id)
+            expanded_probs[t, p] = probs[t, l]           # forward scatter
+            grad_probs[t, l] = grad_expanded_probs[t, p]  # backward gather
+        """
+        if self.is_train and probs.requires_grad and torch.is_grad_enabled():
+            return _DenseRerouteFunction.apply(probs, routing_map, self, placement)
+        with torch.cuda.nvtx.range("Dense reroute forward"):
+            return self.runtime.dense_reroute_forward(
+                *placement.routing, probs, routing_map
             )
 
-    def check_tensors_blob_from_cpp(self):
-        assert (
-            self._physical_to_logical_map.device == torch.device("cuda", self.device)
-            and self._logical_to_physical_map.device
-            == torch.device("cuda", self.device)
-            and self._logical_replica_counts.device == torch.device("cuda", self.device)
-            and self._logical_instance_quota.device == torch.device("cuda", self.device)
-            and self._logical_instance_quota_prefix.device
-            == torch.device("cuda", self.device)
-        )
-        assert (
-            self._physical_to_logical_map.dtype == torch.int32
-            and self._logical_to_physical_map.dtype == torch.int32
-            and self._logical_replica_counts.dtype == torch.int32
-            and self._logical_instance_quota.dtype == torch.int32
-            and self._logical_instance_quota_prefix.dtype == torch.int32
-        )
-        assert (
-            self._physical_to_logical_map.shape
-            == (
-                self.num_alloc_layers,
-                self.num_global_physical_experts,
-            )
-            and self._logical_to_physical_map.shape
-            == (self.num_alloc_layers, self.num_global_logical_experts, self.num_ranks)
-            and self._logical_replica_counts.shape
-            == (
-                self.num_alloc_layers,
-                self.num_global_logical_experts,
-            )
-            and self._logical_instance_quota.shape
-            == (self.num_alloc_layers, self.num_global_logical_experts, self.num_ranks)
-            and self._logical_instance_quota_prefix.shape
-            == (self.num_alloc_layers, self.num_global_logical_experts, self.num_ranks)
-        )
-        assert self._rank_quota_prefix.device == torch.device("cuda", self.device)
-        assert self._rank_quota_prefix.dtype == torch.int32
-        assert self._rank_quota_prefix.shape == (
-            self.num_alloc_layers,
-            self.num_global_logical_experts,
-            self.num_ranks,
-        )
-        assert self._local_expert_loads.device == torch.device("cuda", self.device)
-        assert self._expert_loads_per_rank.device == torch.device("cuda", self.device)
-        assert self._local_expert_loads.dtype == torch.int32
-        assert self._expert_loads_per_rank.dtype == torch.int32
-        assert self._local_expert_loads.shape == (self.num_global_logical_experts,)
-        assert self._expert_loads_per_rank.shape == (
-            self.num_ranks,
-            self.num_global_logical_experts,
-        )
-        assert self.local_replica_weight_buffer.device == torch.device(
-            "cuda", self.device
-        )
-        assert self.local_replica_weight_buffer.dtype == self.weight_data_dtype
-        assert self.local_replica_weight_buffer.shape == (
-            self.num_local_redundant_experts,
-            self.expert_total_numel,
-        )
-        assert self.local_replica_fc1_weight_buffer.device == torch.device(
-            "cuda", self.device
-        )
-        assert self.local_replica_fc1_weight_buffer.dtype == self.weight_data_dtype
-        assert self.local_replica_fc1_weight_buffer.shape == (
-            self.num_local_redundant_experts,
-            self.expert_fc1_numel,
-        )
-        assert self.local_replica_fc2_weight_buffer.device == torch.device(
-            "cuda", self.device
-        )
-        assert self.local_replica_fc2_weight_buffer.dtype == self.weight_data_dtype
-        assert self.local_replica_fc2_weight_buffer.shape == (
-            self.num_local_redundant_experts,
-            self.expert_fc2_numel,
-        )
-        assert self.local_replica_weight_scale_buffer_raw.device == torch.device(
-            "cuda", self.device
-        )
-        assert self.local_replica_weight_scale_buffer_raw.dtype == torch.uint8
-        assert self.local_replica_fc1_weight_scale_buffer.device == torch.device(
-            "cuda", self.device
-        )
-        assert (
-            self.local_replica_fc1_weight_scale_buffer.dtype == self.weight_scale_dtype
-        )
-        assert self.local_replica_fc1_weight_scale_buffer.shape == (
-            self.num_local_redundant_experts,
-            self.expert_fc1_weight_scale_numel,
-        )
-        assert self.local_replica_fc2_weight_scale_buffer.device == torch.device(
-            "cuda", self.device
-        )
-        assert (
-            self.local_replica_fc2_weight_scale_buffer.dtype == self.weight_scale_dtype
-        )
-        assert self.local_replica_fc2_weight_scale_buffer.shape == (
-            self.num_local_redundant_experts,
-            self.expert_fc2_weight_scale_numel,
-        )
-        if self.is_train:
-            assert self.local_replica_grad_buffer.device == torch.device(
-                "cuda", self.device
-            )
-            assert self.local_replica_grad_buffer.dtype == self.grad_dtype
-            assert self.local_replica_grad_buffer.shape == (
-                self.num_local_redundant_experts,
-                self.expert_total_numel,
-            )
-            assert self.local_replica_fc1_grad_buffer.device == torch.device(
-                "cuda", self.device
-            )
-            assert self.local_replica_fc1_grad_buffer.dtype == self.grad_dtype
-            assert self.local_replica_fc1_grad_buffer.shape == (
-                self.num_local_redundant_experts,
-                self.expert_fc1_numel,
-            )
-            assert self.local_replica_fc2_grad_buffer.device == torch.device(
-                "cuda", self.device
-            )
-            assert self.local_replica_fc2_grad_buffer.dtype == self.grad_dtype
-            assert self.local_replica_fc2_grad_buffer.shape == (
-                self.num_local_redundant_experts,
-                self.expert_fc2_numel,
-            )
+    def reroute_sparse(self, placement: Placement, topk_ids: torch.Tensor):
+        """Remap contiguous int64 top-k IDs from logical to physical experts in place."""
+        self.runtime.reroute_sparse(*placement.routing, topk_ids)
+        torch.autograd.graph.increment_version(topk_ids)
 
     def get_comm_stream(self) -> torch.Stream:
         ts: torch.Stream = self.runtime.get_comm_stream()
