@@ -1,7 +1,8 @@
 # UltraEP
 
 [![Paper](https://img.shields.io/badge/Paper-arXiv-B31B1B?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2606.04101)
-[![Blog](https://img.shields.io/badge/Blog-v1.0.0-0A84FF)](https://dots-infra.github.io/UltraEP)
+[![Blog](https://img.shields.io/badge/Blog-Technical%20Report-0A84FF)](https://dots-infra.github.io/UltraEP)
+[![Version](https://img.shields.io/badge/Version-v1.1.0-blue)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 UltraEP is a lightweight yet high-performance expert load balancing library for large-scale MoE training and inference. In expert parallelism (EP), load imbalance across GPUs creates a significant gap between ideal (perfect balancing) and achievable throughput. Instead of relying on stale load history, UltraEP rebalances on the **exact** post-gating load in **real time**: it replicates hot experts and reroutes tokens within every layer of every microbatch, to achieve **near-optimal** end-to-end performance.
@@ -18,11 +19,12 @@ For more design and evaluation details, see our [paper](https://arxiv.org/abs/26
 
 ## News
 
+- [2026/12/13] [v1.1.0](CHANGELOG.md) introduces caller-managed placement and removes the NVSHMEM dependency.
 - [2026/07/15] ✨ Released UltraEP v1.0.0, which has been deployed in our production MoE training.
 
 ## End-to-End Integration & Performance
 
-We provide a fork of [Megatron-LM](https://github.com/Dots-Infra/Megatron-LM-UltraEP) as a reference integration of UltraEP. For a quick start, the [Megatron-LM Training with UltraEP](examples/README.md) guide includes an **8×Hopper runnable demo** with reproducible balancing gains under real training load, plus a Qwen3-235B recipe. SGLang inference integration is currently experimental and will be released once production-ready.
+We provide a fork of [Megatron-LM](https://github.com/Dots-Infra/Megatron-LM-UltraEP) as a reference integration of UltraEP. For a quick start, the [Megatron-LM Training with UltraEP](examples/README.md) guide includes an **8×Hopper runnable demo** with reproducible balancing gains under real training load, plus a Qwen3-235B recipe.
 
 <p align="center"><img src="docs/assets/images/blog-eval_highlights.webp" alt="UltraEP evaluation highlights" width="90%"></p>
 
@@ -50,110 +52,59 @@ You're all set! Simply import `ultra_ep` in your Python project and get started.
 
 ## Interface
 
+The training or inference framework owns each layer's expert weights and manages the lifetime of each [`Placement`](ultra_ep/manager.py). It shares one UltraEP `Manager` across layers with the same EP group and expert layout. The manager provides reusable replica buffers and handles communication between GPUs.
+
+UltraEP's four main runtime APIs span the control plane (expert placement and token routing) and the data plane (weight and gradient transfers).
+
+| Runtime API | Plane | What it does |
+| --- | --- | --- |
+| `solve_placement` | Control | Plans where to replicate busy experts and how to split their tokens across GPUs. |
+| `reroute` | Control | For each token–expert pair, routes the token to either the original expert or one of its replicas, preserving the routing probability. |
+| `weight_sync` | Data | Transfers each original expert's weights to the replica slots on the GPUs specified by the placement. |
+| `grad_reduce` (training only) | Data | Reads replica gradients from peer GPUs and sums them into the original expert's gradients. |
+
 ### 1. Initialization
 
-Create one `Manager` instance per EP group. On each rank, UltraEP reserves the same number of redundant-expert slots, i.e., weight/gradient buffers reused across layers. For each layer, the external framework registers its inherent master experts' weight/gradient pointers with UltraEP for replication/reduction, and uses the redundant buffers exposed by UltraEP for MoE forward and backward compute.
-
 ```python
-# (1) Initialize UltraEP Manager per EP group
 manager = ultra_ep.Manager(
     group=ep_group,
-    num_layers=num_layers,
-    num_local_master_experts=num_experts // ep_size,
-    num_local_redundant_experts=R, # redundant slots reserved per rank
-    expert_fc1_numel=2 * hidden_size * moe_ffn_hidden_size,
-    expert_fc2_numel=hidden_size * moe_ffn_hidden_size,
-    is_train=True,
-    max_microbatches=max_inflight_mbatches, # > 1 for PP/VPP, else 1
-    weight_data_dtype=torch.bfloat16, # expert weight dtype
-    grad_dtype=torch.float32,
-    ## FP8 experts: also pass the scale dtype and numels
-    # weight_scale_dtype=torch.uint8,
-    # expert_fc1_weight_scale_numel=...,
-    # expert_fc2_weight_scale_numel=...,
+    num_local_master_experts=num_experts // ep_size,  # original experts per rank
+    num_local_redundant_experts=R,  # replica slots per rank
+    expert_fc1_numel=fc1_numel,
+    expert_fc2_numel=fc2_numel,
+    weight_data_dtype=torch.bfloat16,
+    is_train=training,  # Set to False for inference to skip gradient buffers.
 )
 
-# (2) UltraEP exposes redundant-expert buffers,
-#   which are reused across layers:
-#     manager.local_replica_{fc1,fc2}_weight_buffer
-#     manager.local_replica_{fc1,fc2}_grad_buffer
-# (3) Register the inherent experts' weight/grad pointers per layer:
-manager.construct_local_master_ptr_pool(
-    layer_id, fc1_weights, fc2_weights, fc1_grads, fc2_grads
-)
+# Once per layer, after the framework has finalized parameter storage.
+weight_ptrs = manager.make_weight_ptrs(fc1_weights, fc2_weights)
+if training:
+    grad_ptrs = manager.make_grad_ptrs(fc1_grads, fc2_grads)
 ```
 
-### 2. Forward and backward
+Use the manager's shared buffers for replicas. For quantized weights such as FP8, configure the scale dtype and sizes, then pass the scale pointers to `weight_sync`.
 
-After routing in the forward pass, `update_placement` computes the per-microbatch replication plan from the exact load, and `weight_sync` materializes it by distributing master weights to replica slots; both are on the critical path. `reroute` expands logical routing to physical replicas in forward and gathers gradients back to logical experts in backward. Backward reuses the saved virtual layer slot to restore replica weights before expert Dgrad, then asynchronously reduces replica Wgrad into master-expert gradients via `grad_reduce`, overlapping the reduction with router and attention backward.
+### 2. Forward
 
 ```python
-# --- Backward-only UltraEP hooks (identity in the forward) ---
-class RestoreReplicaWeights(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, manager, vid):
-        ctx.manager, ctx.vid = manager, vid; return x
-    @staticmethod
-    def backward(ctx, g):
-        # [UltraEP] redistribute weights to replicas
-        ctx.manager.weight_sync(ctx.vid, async_finish=False)
-        return g, None, None
+probs, routing_map = router(hidden_states)
+placement = manager.solve_placement(routing_map)
 
-class StartGradReduce(torch.autograd.Function):
-    # forward: identity ...
-    @staticmethod
-    def backward(ctx, g):
-        # [UltraEP] start async replica -> master expert gradient reduce
-        ctx.manager.gr_event = ctx.manager.grad_reduce(
-            ctx.vid, async_finish=True
-        ); return g, None, None
-
-class JoinGradReduce(torch.autograd.Function):
-    # forward: identity ...
-    @staticmethod
-    def backward(ctx, g):
-        # join grad_reduce here, after the attention backward
-        ctx.manager.gr_event.current_stream_wait(); return g, None
-
-# --- One transformer layer (its backward is autograd-derived) ---
-def transformer_layer(hidden, manager, layer_id):
-    vid = manager.allocate_microbatch_slot(layer_id)  # PP/VPP-safe slot
-    # [UltraEP, bwd-only] join grad_reduce at bwd tail
-    hidden = JoinGradReduce.apply(hidden, manager)
-    # --- Attention ---
-    hidden = hidden + self_attention(hidden)
-    # --- MoE ---
-    residual = hidden
-    probs, routing_map = router(hidden) # gating -> logical routing map
-    # [UltraEP, fwd-only] plan replication from the exact global load
-    manager.update_placement(vid, routing_map)
-    # [UltraEP, fwd-only] distribute master-expert weights to replicas
-    ws_event = manager.weight_sync(vid, async_finish=True)
-    # [UltraEP, fwd/bwd] logical <-> physical routing (hidden under weight_sync)
-    probs, routing_map = manager.reroute(vid, probs, routing_map)
-    # [UltraEP, fwd-only] join weight_sync before token dispatch
-    ws_event.current_stream_wait()
-
-    # [UltraEP, bwd-only] start grad_reduce after expert bwd (async)
-    hidden = StartGradReduce.apply(hidden, manager, vid)  
-    recv_tokens = dispatch(hidden, probs, routing_map)
-    recv_tokens = experts(recv_tokens, probs)  # grouped GEMM over physical experts
-    out = combine(recv_tokens)
-    # [UltraEP, bwd-only] restore weights before expert Dgrad (blocking)
-    out = RestoreReplicaWeights.apply(out, manager, vid)
-    return residual + out
+# Overlap weight transfers with rerouting.
+ready = manager.weight_sync(placement, *weight_ptrs, async_finish=True)
+probs, routing_map = manager.reroute(placement, probs, routing_map)
+ready.current_stream_wait()
+# dispatch -> grouped expert GEMM -> combine
 ```
 
-`update_placement` and `update_placement_sparse` return
-`(physical_to_logical_map, logical_to_physical_map, logical_replica_counts)` as
-read-only CUDA int32 views with shapes `[P]`, `[L, EP]`, and `[L]`, where `P` and
-`L` are the global physical and logical expert counts. Keep the manager alive
-and retain the virtual slot through backward; updating it overwrites these views.
+For top-k IDs, use `solve_placement_sparse` and `reroute_sparse` (in place).
 
-For external placement, pass all three tensors as keyword arguments to
-`weight_sync` and `grad_reduce`. Omitting all three uses the internal placement;
-explicit inputs leave it unchanged. See the [API docstrings](ultra_ep/manager.py)
-for tensor, topology, and lifetime requirements.
+### 3. Backward (training only)
+
+Backward uses the forward placement to restore replica weights and return gradients to the correct experts. For each forward pass, retain the `Placement` object or save just `maps = placement.maps`. This tuple of CUDA tensors holds the mappings between experts and physical slots and the instance counts. If you saved only the maps, reconstruct `placement = ultra_ep.Placement(*maps)`.
+
+1. If the shared replica slots have been overwritten, call `manager.weight_sync(placement, *weight_ptrs)` before computing input gradients.
+2. Once the expert weight gradients are ready, call `manager.grad_reduce(placement, *grad_ptrs)` for every microbatch. It sums gradients from peer GPUs into the original experts' gradients and clears the replica gradient buffers it read.
 
 ## Tests
 
@@ -170,12 +121,12 @@ torchrun --nproc_per_node $GPUS_PER_NODE --nnodes $NNODES --node_rank $NODE_RANK
     tests/test_e2e.py --num-experts 256
 ```
 
-The table below reports one EP64, 256-expert `test_e2e.py` run (4 master + 2 redundant experts/rank, topk = 8, tokens/rank = 8k, bf16 weights, 42 SMs for grad-reduce). The 1.01 final imbalance corresponds to the default balancing tolerance (`ULTRA_EP_QUOTA_ORACLE_EPS=0.01`):
+The table below reports one EP64, 256-expert `test_e2e.py` run (4 original experts + 2 replica slots per rank, topk = 8, tokens/rank = 8k, bf16 weights, 42 SMs for grad-reduce). The 1.01 final imbalance corresponds to the default balancing tolerance (`ULTRA_EP_QUOTA_ORACLE_EPS=0.01`):
 
 | Initial imbalance (max/mean) | **1.51** | **2.01** | **3.03** |
 | :--- | :---: | :---: | :---: |
 | Final imbalance (max/mean) | 1.01 | 1.01 | 1.01 |
-| `update_placement` | 0.067 ms | 0.072 ms | 0.078 ms |
+| `solve_placement` | 0.067 ms | 0.072 ms | 0.078 ms |
 | `reroute` | 0.039 ms | 0.037 ms | 0.036 ms |
 | `weight_sync` (direct, no relay) | 0.214 ms | 0.265 ms | 0.317 ms |
 | Critical-path bandwidth | 706 GB/s | 712 GB/s | 715 GB/s |
@@ -202,7 +153,7 @@ Algorithm and kernel behaviors are controlled entirely through `ULTRA_EP_*` envi
 - `ULTRA_EP_QUOTA_ORACLE_EPS` (default `0.01`): numerical tolerance for the balancing ratio.
 - `ULTRA_EP_QUOTA_LOCALITY_AWARE` (default `1`): locality-aware per-rank quota decomposition to cut remote traffic.
 - `ULTRA_EP_QUOTA_MIN_TOKENS_PER_REPLICA` (default `1024`): minimal load allocated to a replica.
-- `ULTRA_EP_QUOTA_ALLOW_ZERO_MASTER_QUOTA` (default `0`): allow zero-load master expert.
+- `ULTRA_EP_QUOTA_ALLOW_ZERO_MASTER_QUOTA` (default `0`): allow an original expert to send all its tokens to replicas.
 - `ULTRA_EP_QUOTA_KERNEL_STAGE` (default `1`): quota kernel stage (`0` or `1`).
 - `ULTRA_EP_QUOTA_REROUTE_INTERLEAVE` (default `1`): interleave token order to avoid congestion in subsequent dispatch.
 
@@ -221,6 +172,13 @@ python -m ultra_ep.load_viewer --path <trace_dir> --host 0.0.0.0 --port 8765
 ```
 
 <p align="center"><img src="images/load_viewer_static.webp" alt="UltraEP load viewer" width="90%"></p>
+
+## Related Projects
+
+- [ECHO](https://github.com/NVIDIA/Megatron-LM/pull/2368) clones hot experts onto GPUs with spare capacity to handle excess tokens.
+- [MoonEP](https://github.com/MoonshotAI/MoonEP) dynamically replicates experts so every rank processes the same number of tokens.
+- [DeepEP](https://github.com/deepseek-ai/DeepEP#expert-load-balancing) has introduced load balancing APIs for weight prefetching, gradient reduction and replica planning since V2.5.
+- [MiniMax M4 (§3.2.1)](https://arxiv.org/abs/2612.11484) integrates UltraEP into its interleaved combined-1F1B pipeline for training.
 
 ## Acknowledgement
 

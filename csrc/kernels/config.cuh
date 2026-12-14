@@ -10,7 +10,6 @@ namespace ultra_ep::kernels {
 using GradScalar = float;
 
 inline constexpr int kMaxNvlDomainSize = 72;
-inline constexpr int kMaxGradReduceTaskCount = 256;
 inline constexpr int kMaxWeightSyncTaskCount = 256;
 
 inline constexpr std::size_t kNumTMAAlignBytes = 16;

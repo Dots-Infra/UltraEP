@@ -12,28 +12,30 @@ class _DenseRerouteFunction(torch.autograd.Function):
         probs: torch.Tensor,  # [T, L] float, requires_grad
         routing_map: torch.Tensor,  # [T, L] bool
         manager,
-        layer_id: int,
+        placement,
     ):
         expanded_probs, expanded_routing_map = manager.runtime.dense_reroute_forward(
-            layer_id, probs, routing_map
+            *placement.routing, probs, routing_map
         )
 
         ctx.mark_non_differentiable(expanded_routing_map)
 
         # Keep the Python allocation owner alive until backward has finished.
         ctx.manager = manager
-        ctx.routing_map = routing_map
-        ctx.expanded_routing_map = expanded_routing_map
-        ctx.layer_id = layer_id
-
+        # The expanded map identifies the selected instance for each token.
+        # Quotas are only needed during forward.
+        ctx.save_for_backward(
+            placement.logical_to_physical_map,
+            placement.logical_replica_counts,
+            routing_map,
+            expanded_routing_map,
+        )
         return expanded_probs, expanded_routing_map
 
     @staticmethod
     def backward(ctx, grad_expanded_probs: torch.Tensor, grad_expanded_routing_map):
+        l2p, counts, routing_map, expanded_routing_map = ctx.saved_tensors
         grad_probs = ctx.manager.runtime.dense_reroute_backward(
-            ctx.layer_id,
-            grad_expanded_probs,
-            ctx.routing_map,
-            ctx.expanded_routing_map,
+            l2p, counts, grad_expanded_probs, routing_map, expanded_routing_map
         )
         return grad_probs, None, None, None

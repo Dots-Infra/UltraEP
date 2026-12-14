@@ -24,79 +24,6 @@ std::tuple<int64_t, int64_t, int64_t> get_replica_buffer_layout(int64_t fc1_nume
                                                                 int64_t fc2_scale_numel,
                                                                 int scale_bytes);
 
-/* Describes the placement of global experts across all ranks.
-
-Attributes:
-    physical_to_logical_map: [num_layers, num_global_physical_experts]
-        mapping from physical to logical expert indices
-    logical_to_physical_map: [num_layers, num_global_logical_experts, max_replicas]
-        mapping from logical to physical expert indices, padded with -1.
-        The first entry is always the master, followed by replicas.
-    logical_replica_counts: [num_layers, num_global_logical_experts]
-        number of replicas for each logical expert (includes master)
-
-Example:
-    Suppose EP2 (2 GPUs) and 4 logical experts 0~3, each EP rank has 1 redundant expert
-    Omit the first index for layer for simplicity
-    - Master assignment: rank0 masters [2, 1], rank1 masters [0, 3]
-    - num_local_physical_experts = 2 + 1 = 3 per rank
-    - Physical layout:
-        * Rank 0: physical [0,1,2] = [master(2), master(1), redundant]
-        * Rank 1: physical [3,4,5] = [master(0), master(3), redundant]
-    - Suppose rank0 replicates expert 3, rank1 replicates expert 1
-    - physical_to_logical_map: [2, 1, 3, 0, 3, 1]
-        (physical 0→2, 1→1, 2→3, 3→0, 4→3, 5→1)
-    - logical_to_physical_map: [[3, -1], [1, 5], [0, -1], [4, 2]]
-        (expert 0: master at phys 3; expert 1: master at phys 1, replica at phys 5;
-        expert 2: master at phys 0; expert 3: master at phys 4, replica at phys 2)
-    - logical_replica_counts: [1, 2, 1, 2]
-*/
-struct GlobalExpertPlacement {
-    // Device tensor views (strided views into device_buffer)
-    torch::Tensor physical_to_logical_map;
-    torch::Tensor logical_to_physical_map;
-    torch::Tensor logical_replica_counts;
-    torch::Tensor logical_instance_quota;
-    torch::Tensor logical_instance_quota_prefix;
-    torch::Tensor rank_quota_prefix;
-
-    // Contiguous per-layer buffer management.
-    // Layout per layer:
-    //   [p2l (P) | l2p (L*R) | lcnts (L) | quota (L*R) | quota_prefix (L*R)]
-    // with padding to alignment.
-    // Cross-layer stride is per_layer_stride_numel (may be > per_layer_data_numel for alignment).
-    int32_t* device_buffer = nullptr;
-    int num_layers_ = 0;
-    int p2l_numel = 0;               // = num_global_physical_experts
-    int l2p_numel = 0;               // = num_global_logical_experts * max_replicas_dim
-    int lcnts_numel = 0;             // = num_global_logical_experts
-    int quota_numel = 0;             // = num_global_logical_experts * max_replicas_dim
-    int quota_prefix_numel = 0;      // = num_global_logical_experts * max_replicas_dim
-    int rank_quota_numel = 0;        // = num_global_logical_experts * max_replicas_dim
-    int per_layer_data_numel = 0;    // = p2l + l2p + lcnts + quota + quota_prefix
-    int per_layer_stride_numel = 0;  // aligned stride (in int32 elements)
-    int per_layer_data_bytes = 0;
-    int per_layer_stride_bytes = 0;
-    int total_bytes = 0;
-
-    // Alignment keeps per-layer device slices cacheline-friendly.
-    static constexpr int ALIGNMENT_BYTES = 256;
-
-    // Initialize contiguous buffers and create tensor views.
-    void init(int num_layers,
-              int num_global_physical_experts,
-              int num_global_logical_experts,
-              int max_replicas_dim,
-              int device_id);
-
-    // Free contiguous buffers. Safe to call multiple times.
-    void cleanup();
-
-    // Raw pointer access for a specific layer.
-    std::tuple<int32_t*, int32_t*, int32_t*> get_device_ptrs(int layer_id) const;
-    std::tuple<int32_t*, int32_t*, int32_t*> get_quota_ptrs(int layer_id) const;
-};
-
 class Manager {
     // Process-group topology (immutable after construction)
     int rank_idx;
@@ -107,7 +34,6 @@ class Manager {
     int num_device_sms = 0;
 
     // Model and expert settings
-    int num_layers;
     int num_local_master_experts;
     int num_local_redundant_experts;
     int num_local_physical_experts;
@@ -126,9 +52,6 @@ class Manager {
     int num_global_logical_experts;
     bool is_train;
 
-    // Placement buffers are device-resident; legacy placement owns any CPU staging internally.
-    GlobalExpertPlacement placement;
-
     // After external symmetric buffers and device workspaces are initialized,
     // this flag will be true.
     bool _available = false;
@@ -143,10 +66,6 @@ class Manager {
     int32_t* local_barrier_signals = nullptr;  // [kNumLifetimeBarrierChannels * num_nvl_ranks]
     torch::Tensor local_barrier_signals_tensor;
     int32_t** _remote_barrier_signal_ptrs = nullptr;  // [kMaxNvlDomainSize]
-    // Completion event for the latest placement update / forward-buffer pre-zero.
-    // Train mode tracks one slot per layer; inference mode uses slot 0 as the shared buffer.
-    std::vector<std::optional<EventHandle>> placement_ready_events_;
-    std::vector<int64_t> placement_ready_stream_ids_;
 
     // Device-side local replica weight data/scale and grad buffers, shared by
     // layers.  The backing allocations are owned by Python's Symmetric Memory
@@ -217,21 +136,22 @@ class Manager {
     torch::Tensor local_expert_loads_tensor;           // [L]
     torch::Tensor expert_loads_per_rank_tensor;        // [num_ranks, L]
 
-    int placement_sync_slot(const int layer_id) const { return is_train ? layer_id : 0; }
     void lifetime_barrier(int channel);
-    void record_placement_ready(const int layer_id, const at::cuda::CUDAStream& stream);
-    void wait_for_placement_ready(const int layer_id, const at::cuda::CUDAStream& stream) const;
-    std::tuple<int32_t*, int32_t*, int32_t*> get_placement_ptrs(
-        int layer_id,
-        const std::optional<torch::Tensor>& physical_to_logical_map,
-        const std::optional<torch::Tensor>& logical_to_physical_map,
-        const std::optional<torch::Tensor>& logical_replica_counts) const;
+    int64_t* master_ptrs(const torch::Tensor& tensor) const;
+    int32_t* placement_ptr(const torch::Tensor& tensor,
+                           at::IntArrayRef shape,
+                           const at::cuda::CUDAStream& stream) const;
+    const int32_t* routing_prefix(const std::optional<torch::Tensor>& prefix) const;
+    // Caller-owned tensors in Python Placement order: p2l, l2p, counts, quota,
+    // quota prefix, source-rank quota prefix. Backward only needs the first three.
+    std::tuple<int32_t*, int32_t*, int32_t*> get_placement_ptrs(const std::vector<torch::Tensor>& placement,
+                                                                const at::cuda::CUDAStream& stream) const;
+    std::tuple<int32_t*, int32_t*, int32_t*> get_quota_ptrs(const std::vector<torch::Tensor>& placement) const;
 
 public:
     Manager(const int& rank_idx,
             const int& num_ranks,
             const int& num_nvl_ranks,
-            const int& num_layers,
             const int& num_local_master_experts,
             const int& num_local_redundant_experts,
             const int64_t& expert_fc1_numel,
@@ -276,46 +196,46 @@ public:
     // Parameters (ptr tensor of local master grad buffers, for the current layer):
     // - local_master_fc1_grad_ptr_tensor: [num_local_master_experts]
     // - local_master_fc2_grad_ptr_tensor: [num_local_master_experts]
-    std::optional<EventHandle> grad_reduce(const int& layer_id,
+    std::optional<EventHandle> grad_reduce(const std::vector<torch::Tensor>& placement,
                                            torch::Tensor& local_master_fc1_grad_ptr_tensor,
                                            torch::Tensor& local_master_fc2_grad_ptr_tensor,
                                            std::optional<EventHandle>& previous_event,
-                                           bool async,
-                                           const std::optional<torch::Tensor>& physical_to_logical_map = std::nullopt,
-                                           const std::optional<torch::Tensor>& logical_to_physical_map = std::nullopt,
-                                           const std::optional<torch::Tensor>& logical_replica_counts = std::nullopt);
+                                           bool async);
     // Sync replica weights with masters
     // Parameters (ptr tensor of local master weight buffers, for the current layer):
     // - local_master_fc1_weight_ptr_tensor: [num_local_master_experts]
     // - local_master_fc2_weight_ptr_tensor: [num_local_master_experts]
-    std::optional<EventHandle> weight_sync(const int& layer_id,
+    std::optional<EventHandle> weight_sync(const std::vector<torch::Tensor>& placement,
                                            torch::Tensor& local_master_fc1_weight_ptr_tensor,
                                            torch::Tensor& local_master_fc2_weight_ptr_tensor,
                                            torch::Tensor& local_master_fc1_weight_scale_ptr_tensor,
                                            torch::Tensor& local_master_fc2_weight_scale_ptr_tensor,
                                            std::optional<EventHandle>& previous_event,
-                                           bool async,
-                                           const std::optional<torch::Tensor>& physical_to_logical_map = std::nullopt,
-                                           const std::optional<torch::Tensor>& logical_to_physical_map = std::nullopt,
-                                           const std::optional<torch::Tensor>& logical_replica_counts = std::nullopt);
+                                           bool async);
 
     // Placement is split around the Python torch.distributed collective:
     //   compute_*_local_loads -> all_reduce/all_gather -> solve_placement.
     void compute_local_loads(torch::Tensor& routing_map);
     void compute_local_loads_sparse(torch::Tensor& topk_ids);
-    void solve_placement(const int& layer_id, torch::Tensor& expert_loads_per_rank);
-    void solve_placement_legacy(const int& layer_id, torch::Tensor& global_loads);
+    void solve_placement(const std::vector<torch::Tensor>& placement, torch::Tensor& expert_loads_per_rank);
+    void solve_placement_legacy(const std::vector<torch::Tensor>& placement, torch::Tensor& global_loads);
 
     // In-place remap topk_ids from logical to physical expert IDs using current placement.
     // topk_ids: [T, K] int64, modified in-place on GPU.
-    void reroute_sparse(const int& layer_id, torch::Tensor& topk_ids);
+    void reroute_sparse(const torch::Tensor& l2p,
+                        const torch::Tensor& counts,
+                        const std::optional<torch::Tensor>& prefix,
+                        torch::Tensor& topk_ids);
 
     // Expand logical routing to physical routing in dense [T, L] form.
-    std::tuple<torch::Tensor, torch::Tensor> dense_reroute_forward(const int& layer_id,
+    std::tuple<torch::Tensor, torch::Tensor> dense_reroute_forward(const torch::Tensor& l2p,
+                                                                   const torch::Tensor& counts,
+                                                                   const std::optional<torch::Tensor>& prefix,
                                                                    torch::Tensor& probs,
                                                                    torch::Tensor& routing_map);
 
-    torch::Tensor dense_reroute_backward(const int& layer_id,
+    torch::Tensor dense_reroute_backward(const torch::Tensor& l2p,
+                                         const torch::Tensor& counts,
                                          torch::Tensor& grad_expanded_probs,
                                          torch::Tensor& routing_map,
                                          torch::Tensor& expanded_routing_map);
@@ -348,12 +268,6 @@ public:
         EP_HOST_ASSERT(is_train && "Grad buffer not available in inference mode");
         return local_replica_fc2_grad_buffer_tensor;
     }
-    torch::Tensor get_physical_to_logical_map_tensor() const { return placement.physical_to_logical_map; }
-    torch::Tensor get_logical_to_physical_map_tensor() const { return placement.logical_to_physical_map; }
-    torch::Tensor get_logical_replica_counts_tensor() const { return placement.logical_replica_counts; }
-    torch::Tensor get_logical_instance_quota_tensor() const { return placement.logical_instance_quota; }
-    torch::Tensor get_logical_instance_quota_prefix_tensor() const { return placement.logical_instance_quota_prefix; }
-    torch::Tensor get_rank_quota_prefix_tensor() const { return placement.rank_quota_prefix; }
     torch::Tensor get_global_logical_expert_loads_tensor() const { return global_logical_expert_loads_tensor; };
 
     torch::Tensor get_local_expert_loads_tensor() const { return local_expert_loads_tensor; }
@@ -396,7 +310,6 @@ static void register_apis(pybind11::module_& m) {
                             int,
                             int,
                             int,
-                            int,
                             int64_t,
                             int64_t,
                             int,
@@ -433,7 +346,6 @@ static void register_apis(pybind11::module_& m) {
              pybind11::arg("rank_idx"),
              pybind11::arg("num_ranks"),
              pybind11::arg("num_nvl_ranks"),
-             pybind11::arg("num_layers"),
              pybind11::arg("num_local_master_experts"),
              pybind11::arg("num_local_redundant_experts"),
              pybind11::arg("expert_fc1_numel"),
@@ -480,26 +392,20 @@ static void register_apis(pybind11::module_& m) {
         .def("dense_reroute_backward", &Manager::dense_reroute_backward)
         .def("grad_reduce",
              &Manager::grad_reduce,
-             pybind11::arg("layer_id"),
+             pybind11::arg("placement"),
              pybind11::arg("local_master_fc1_grad_ptr_tensor"),
              pybind11::arg("local_master_fc2_grad_ptr_tensor"),
              pybind11::arg("previous_event"),
-             pybind11::arg("async_finish"),
-             pybind11::arg("physical_to_logical_map") = pybind11::none(),
-             pybind11::arg("logical_to_physical_map") = pybind11::none(),
-             pybind11::arg("logical_replica_counts") = pybind11::none())
+             pybind11::arg("async_finish"))
         .def("weight_sync",
              &Manager::weight_sync,
-             pybind11::arg("layer_id"),
+             pybind11::arg("placement"),
              pybind11::arg("local_master_fc1_weight_ptr_tensor"),
              pybind11::arg("local_master_fc2_weight_ptr_tensor"),
              pybind11::arg("local_master_fc1_weight_scale_ptr_tensor"),
              pybind11::arg("local_master_fc2_weight_scale_ptr_tensor"),
              pybind11::arg("previous_event"),
-             pybind11::arg("async_finish"),
-             pybind11::arg("physical_to_logical_map") = pybind11::none(),
-             pybind11::arg("logical_to_physical_map") = pybind11::none(),
-             pybind11::arg("logical_replica_counts") = pybind11::none())
+             pybind11::arg("async_finish"))
         .def("set_weight_sync_plan_mode", &Manager::set_weight_sync_plan_mode)
         .def("set_grad_reduce_deterministic", &Manager::set_grad_reduce_deterministic)
         .def("get_comm_stream", &Manager::get_comm_stream)
@@ -514,12 +420,6 @@ static void register_apis(pybind11::module_& m) {
         .def("get_local_replica_grad_buffer_tensor", &Manager::get_local_replica_grad_buffer_tensor)
         .def("get_local_replica_fc1_grad_buffer_tensor", &Manager::get_local_replica_fc1_grad_buffer_tensor)
         .def("get_local_replica_fc2_grad_buffer_tensor", &Manager::get_local_replica_fc2_grad_buffer_tensor)
-        .def("get_physical_to_logical_map_tensor", &Manager::get_physical_to_logical_map_tensor)
-        .def("get_logical_to_physical_map_tensor", &Manager::get_logical_to_physical_map_tensor)
-        .def("get_logical_replica_counts_tensor", &Manager::get_logical_replica_counts_tensor)
-        .def("get_logical_instance_quota_tensor", &Manager::get_logical_instance_quota_tensor)
-        .def("get_logical_instance_quota_prefix_tensor", &Manager::get_logical_instance_quota_prefix_tensor)
-        .def("get_rank_quota_prefix_tensor", &Manager::get_rank_quota_prefix_tensor)
         .def("get_global_logical_expert_loads_tensor", &Manager::get_global_logical_expert_loads_tensor)
         .def("get_local_expert_loads_tensor", &Manager::get_local_expert_loads_tensor)
         .def("get_expert_loads_per_rank_tensor", &Manager::get_expert_loads_per_rank_tensor);
